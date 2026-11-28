@@ -7,12 +7,13 @@
 //! as of 2026-10). Without a portal or a preference, GtkSettings: its dark preference (Plasma
 //! sets it with its dark colours, its theme staying `Breeze`) or a dark theme's name
 //! (`Adwaita-dark`, `Breeze-Dark`, from XSETTINGS or GSettings), followed as they change. The
-//! user's languages are gettext's variables.
+//! user's languages are gettext's variables; the short date's pattern and today's date are the C
+//! library's, in the locale GTK set up (`setlocale(LC_ALL, "")` as it starts).
 //!
 //! The text scale ([zoom]) is GtkSettings' too, followed the same way.
 
 use std::cell::Cell;
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
@@ -73,6 +74,63 @@ pub fn languages() -> Vec<String> {
   let var = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
   let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(var);
   tags(&var("LANGUAGE").unwrap_or_default(), locale.as_deref())
+}
+
+/// The user's short date as a `strftime` pattern (`%d.%m.%Y`, `%m/%d/%y`): the C library's
+/// `nl_langinfo_l(D_FMT)` for the environment's `LC_TIME`, its own locale, so whether GTK set the
+/// process's yet doesn't matter; `None` in the `C` locale (`%m/%d/%y`, which is no one's).
+pub fn date_pattern() -> Option<String> {
+  // glibc's and musl's `D_FMT` and `LC_TIME_MASK`, <langinfo.h> and <locale.h>.
+  const D_FMT: c_int = 0x20029;
+  const LC_TIME_MASK: c_int = 1 << 2;
+  unsafe extern "C" {
+    fn newlocale(mask: c_int, locale: *const c_char, base: *mut c_void) -> *mut c_void;
+    fn nl_langinfo_l(item: c_int, locale: *mut c_void) -> *const c_char;
+    fn freelocale(locale: *mut c_void);
+  }
+
+  // SAFETY: a locale from the environment (`""`), read and freed here; the string it keeps is
+  // copied before it goes.
+  unsafe {
+    let loc = newlocale(LC_TIME_MASK, c"".as_ptr(), null_mut());
+    if loc.is_null() {
+      return None;
+    }
+
+    let p = nl_langinfo_l(D_FMT, loc);
+    let s = (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned());
+    freelocale(loc);
+    s.filter(|s| s != "%m/%d/%y")
+  }
+}
+
+/// Today in the user's time zone as (year, month, day): the C library's `localtime_r`.
+pub fn today() -> (u32, u32, u32) {
+  /// <time.h>'s `struct tm`.
+  #[repr(C)]
+  struct Tm {
+    sec_to_isdst: [c_int; 9],
+    gmtoff: c_long,
+    zone: *const c_char,
+  }
+
+  /// `time_t`: a `long` on glibc and musl, but 64 bits on x32.
+  #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
+  type TimeT = c_long;
+  #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+  type TimeT = i64;
+
+  unsafe extern "C" {
+    fn time(t: *mut TimeT) -> TimeT;
+    fn localtime_r(t: *const TimeT, tm: *mut Tm) -> *mut Tm;
+  }
+
+  let mut tm = Tm { sec_to_isdst: [0; 9], gmtoff: 0, zone: null() };
+  // SAFETY: a null for `time`'s output, and a `struct tm` to fill.
+  let now = unsafe { time(null_mut()) };
+  unsafe { localtime_r(&now, &mut tm) };
+  let [_, _, _, day, month, year, ..] = tm.sec_to_isdst;
+  ((year + 1900) as u32, (month + 1) as u32, day as u32)
 }
 
 /// The tags of a `LANGUAGE` list, or of the locale's name without one; none when the locale is

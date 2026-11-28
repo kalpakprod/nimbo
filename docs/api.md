@@ -46,6 +46,22 @@ nimbo: `ui.scroll_area(Style::new().h(px(80.0)).scroll(Axes::VERTICAL), |ui| { �
 
 ![Scroll view](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/scroll-view.png)
 
+### Scroll anchor
+
+SwiftUI: `ScrollView { … }.defaultScrollAnchor(.bottom)`
+
+nimbo: `ui.default_scroll_anchor(UnitPoint::BOTTOM).scroll_area(style, |ui| { … })`
+
+![Scroll anchor](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/scroll-anchor.png)
+
+### Content margins
+
+SwiftUI: `ScrollView { … }.contentMargins(.top, 28).contentMargins(.bottom, 8)`
+
+nimbo: `ui.content_margins([28.0, 0.0, 8.0, 0.0], ContentMarginPlacement::Automatic).scroll_area(style, |ui| { … })`
+
+![Content margins](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/content-margins.png)
+
 ### Overlay
 
 SwiftUI: `.overlay(alignment: .topTrailing) { … }`
@@ -87,6 +103,14 @@ SwiftUI: `Text("WER").underline(pattern: .dot)`
 nimbo: `ui.text("WER", s.underline(LinePattern::Dot)); s.strikethrough(LinePattern::Solid)`
 
 ![Underline](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/underline.png)
+
+### Styled text
+
+SwiftUI: `Text("fn ").foregroundStyle(.pink).bold() + Text("main").italic(); Text(attributedString).textSelection(.enabled)`
+
+nimbo: `let mut code = AttributedString::new(); code.push("fn ", Attributes::new().color(pink).weight(Weight::Bold)).push("main", Attributes::new().italic()); ui.text(&code, s); ui.selectable_text(&code, s)`
+
+![Styled text](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/styled-text.png)
 
 ### Selectable text
 
@@ -305,6 +329,30 @@ SwiftUI: `.searchable(text: $query)`
 nimbo: `ui.search_field(&mut self.query, "Search")`
 
 ![Search field](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/search-field.png)
+
+### Date picker
+
+SwiftUI: `DatePicker("Start", selection: $start, in: ...end, displayedComponents: .date)`
+
+nimbo: `DatePicker::new(&mut self.start).range(..=END).show(ui)`
+
+![Date picker](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/date-picker.png)
+
+### Date picker style
+
+SwiftUI: `DatePicker(…).datePickerStyle(.field)`
+
+nimbo: `ui.date_picker_style(&FieldDatePickerStyle).date_picker(&mut self.start)`
+
+![Date picker style](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/date-picker-style.png)
+
+### Character palette
+
+SwiftUI: `NSApp.orderFrontCharacterPalette(nil), Edit ▸ Emoji & Symbols (AppKit; SwiftUI has none)`
+
+nimbo: `if character_palette::available().is_ok() && ui.icon_button(Icon::SMILE).clicked { ui.character_palette() }; Emoji & Symbols in a field's edit menu`
+
+![Character palette](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/character-palette.png)
 
 ### Text field style
 
@@ -530,9 +578,9 @@ nimbo: `ui.menu("Actions", |ui| { ui.menu_item("Copy"); })`
 
 ### Lazy column
 
-SwiftUI: `LazyVStack { ForEach(…) }`
+SwiftUI: `LazyVStack(spacing: 0) { ForEach(…) }`
 
-nimbo: `ui.virtual_col(heights, |i| i, |ui, i| { … })`
+nimbo: `ui.lazy_col(Style::new(), n, |i| i, |ui, i| { … })`
 
 ![Lazy column](https://raw.githubusercontent.com/vladkens/nimbo/assets/api/lazy-column.png)
 

@@ -55,11 +55,14 @@ pub const BLOCKS: &[Block] = &[
   b("Layout", "Spacer", "Spacer()", "ui.spacer()"),
   b("Layout", "Divider", "Divider()", "ui.divider()"),
   b("Layout", "Scroll view", "ScrollView(.vertical) { … }", "ui.scroll_area(Style::new().h(px(80.0)).scroll(Axes::VERTICAL), |ui| { … })"),
+  b("Layout", "Scroll anchor", "ScrollView { … }.defaultScrollAnchor(.bottom)", "ui.default_scroll_anchor(UnitPoint::BOTTOM).scroll_area(style, |ui| { … })"),
+  b("Layout", "Content margins", "ScrollView { … }.contentMargins(.top, 28).contentMargins(.bottom, 8)", "ui.content_margins([28.0, 0.0, 8.0, 0.0], ContentMarginPlacement::Automatic).scroll_area(style, |ui| { … })"),
   b("Layout", "Overlay", ".overlay(alignment: .topTrailing) { … }", "ui.float(Float::parent().attach(UnitPoint::TOP_TRAILING).anchor(UnitPoint::TOP_TRAILING)).el(style)"),
   b("Text", "Text", "Text(\"Title\").font(.headline).foregroundStyle(.secondary)", "ui.text(\"Title\", TextStyle::new(t.bold(), t.secondary()))"),
   b("Text", "Localized text", "Text(\"Keep the history\"); String(localized: \"\\(name) is not on disk\")", "ui.text(t!(\"Keep the history\"), s); t!(\"{name} is not on disk\", name); tn!(\"{n} file\", \"{n} files\", count)"),
   b("Text", "Line limit", "Text(path).lineLimit(1).truncationMode(.middle)", "ui.text(path, t.body().line_limit(1).truncation(TruncationMode::Middle))"),
   b("Text", "Underline", "Text(\"WER\").underline(pattern: .dot)", "ui.text(\"WER\", s.underline(LinePattern::Dot)); s.strikethrough(LinePattern::Solid)"),
+  b("Text", "Styled text", "Text(\"fn \").foregroundStyle(.pink).bold() + Text(\"main\").italic(); Text(attributedString).textSelection(.enabled)", "let mut code = AttributedString::new(); code.push(\"fn \", Attributes::new().color(pink).weight(Weight::Bold)).push(\"main\", Attributes::new().italic()); ui.text(&code, s); ui.selectable_text(&code, s)"),
   b("Text", "Selectable text", "Text(log).textSelection(.enabled)", "ui.selectable_text(&log, t.body())"),
   b("Text", "Link", "Link(\"Learn more\", destination: url)", "if ui.link(\"Learn more…\").clicked { nimbo::open::url(URL)? }"),
   b("Text", "Image", "Image(systemName: \"gear\")", "ui.icon(Icon::GEAR, 20.0, t.text())"),
@@ -87,6 +90,9 @@ pub const BLOCKS: &[Block] = &[
   b("Controls", "Multi-line field", "TextField(\"Notes\", text: $notes, axis: .vertical)", "TextField::new(&mut self.notes, \"Notes\").axis(Axis::Vertical).show(ui)"),
   b("Controls", "Secure field", "SecureField(\"Password\", text: $key)", "ui.secure_field(&mut self.key, \"Password\")"),
   b("Controls", "Search field", ".searchable(text: $query)", "ui.search_field(&mut self.query, \"Search\")"),
+  b("Controls", "Date picker", "DatePicker(\"Start\", selection: $start, in: ...end, displayedComponents: .date)", "DatePicker::new(&mut self.start).range(..=END).show(ui)"),
+  b("Controls", "Date picker style", "DatePicker(…).datePickerStyle(.field)", "ui.date_picker_style(&FieldDatePickerStyle).date_picker(&mut self.start)"),
+  b("Controls", "Character palette", "NSApp.orderFrontCharacterPalette(nil), Edit ▸ Emoji & Symbols (AppKit; SwiftUI has none)", "if character_palette::available().is_ok() && ui.icon_button(Icon::SMILE).clicked { ui.character_palette() }; Emoji & Symbols in a field's edit menu"),
   b("Controls", "Text field style", "VStack { TextField(\"Name\", text: $name); TextField(\"City\", text: $city) }.textFieldStyle(.plain)", "ui.text_field_style(&PlainTextFieldStyle).col(style, |ui| { ui.text_field(&mut self.name, \"Name\"); ui.text_field(&mut self.city, \"City\"); }); ui.text_field(&mut self.email, \"E-mail\")"),
   b("Controls", "Custom text field style", "struct Underline: TextFieldStyle { func _body(configuration: TextField<_Label>) -> some View { configuration.padding(…).overlay(alignment: .bottom) { … } } }", "impl TextFieldStyle for Underline { fn make_body(&self, ui: &mut Ui, mut c: TextFieldConfiguration) { ui.row(style.scroll(c.axis().into()), |ui| c.text(ui, &fs)); } } ui.text_field_style(&Underline).text_field(&mut self.city, \"City\")"),
   b("Controls", "Progress", "ProgressView(value: 0.42)", "ui.progress(Some(0.42))"),
@@ -114,7 +120,7 @@ pub const BLOCKS: &[Block] = &[
   b("Containers", "Toolbar", "Detail().toolbar { ToolbarItem(placement: .principal) { … }; ToolbarItem(placement: .primaryAction) { … } } in a NavigationSplitView", "ui.toolbar(|ui| ui.toolbar_item(ToolbarItemPlacement::PrimaryAction, |ui| _ = ui.icon_button(Icon::DOC))) in a column"),
   b("Containers", "Unified toolbar", ".windowToolbarStyle(.unified)", "ui.window_toolbar_style(WindowToolbarStyle::Unified); ui.row(band, |ui| { … }) at the window's top"),
   b("Containers", "Menu", "Menu(\"Actions\") { Button(…) }", "ui.menu(\"Actions\", |ui| { ui.menu_item(\"Copy\"); })"),
-  b("Containers", "Lazy column", "LazyVStack { ForEach(…) }", "ui.virtual_col(heights, |i| i, |ui, i| { … })"),
+  b("Containers", "Lazy column", "LazyVStack(spacing: 0) { ForEach(…) }", "ui.lazy_col(Style::new(), n, |i| i, |ui, i| { … })"),
   b("Containers", "Scroll behavior", "ScrollView { … }.scrollIndicators(.hidden).onScrollGeometryChange(…) { … }", "let b = ui.scroll_behavior(id, Axes::VERTICAL); ui.with_id(id).col(style.scroll(Axes::VERTICAL), |ui| { …; if let Some(bar) = b.bar(Axis::Vertical) { ui.with_id(b.thumb(Axis::Vertical)).float(at).el(knob) } })"),
   b("Containers", "Scroll indicators", "NSScroller.knobStyle = .light (AppKit; SwiftUI has none)", "ui.set_environment(Some(ScrollerKnob::DARK.color(red))); ui.scroll_area(style, |ui| { … })"),
   b("Containers", "Stack queries", "Divider() follows its stack's axis (SwiftUI has no API for it)", "let line = match ui.parent_axis() { Some(Axis::Horizontal) => v, _ => h }; ui.child_count() == 0"),
@@ -248,7 +254,7 @@ mod pages {
           "Lazy column" => Self::variants(ui, Shown::Plain, |ui| {
             ui.scroll_area(Style::new().w(px(200.0)).h(px(60.0)), |ui| {
               let item = |ui: &mut Ui, i: usize| ui.text(format_args!("Item {i}"), t.label());
-              ui.virtual_col((0..1000).map(|_| 20.0), |i| i, item);
+              ui.lazy_col(Style::new(), 1000, |i| i, item);
             });
           }),
 
@@ -285,17 +291,18 @@ mod pages {
     }
   }
   mod controls {
-    //! The control blocks, built live: buttons, toggles, sliders, pickers and text fields in the
-    //! system's styles and in the gallery's own, progress, a badge, a hotkey recorder, a control
-    //! drawn on a button's behaviour and help marks.
+    //! The control blocks, built live: buttons, toggles, sliders, pickers, text fields and dates in
+    //! the system's styles and in the gallery's own, progress, a badge, a hotkey recorder, a
+    //! control drawn on a button's behaviour and help marks.
 
     use nimbo::{
       Align, Axis, BorderedProminentButtonStyle, BorderlessButtonStyle, Button,
-      ButtonConfiguration, ButtonRole, ButtonStyle, ButtonToggleStyle, CheckboxToggleStyle,
-      FieldStyle, Icon, InlinePickerStyle, Picker, PickerConfiguration, PickerStyle,
-      PlainSliderStyle, PlainTextFieldStyle, PlainToggleStyle, Quad, Rect, SegmentedPickerStyle,
-      Slider, SliderConfiguration, SliderStyle, Style, Tag, TextField, TextFieldConfiguration,
-      TextFieldStyle, TextStyle, ToggleConfiguration, ToggleStyle, Tone, Ui, alpha, grow, mix, px,
+      ButtonConfiguration, ButtonRole, ButtonStyle, ButtonToggleStyle, CheckboxToggleStyle, Date,
+      DatePicker, FieldDatePickerStyle, FieldStyle, Icon, InlinePickerStyle, Picker,
+      PickerConfiguration, PickerStyle, PlainSliderStyle, PlainTextFieldStyle, PlainToggleStyle,
+      Quad, Rect, SegmentedPickerStyle, Slider, SliderConfiguration, SliderStyle, Style, Tag,
+      TextField, TextFieldConfiguration, TextFieldStyle, TextStyle, ToggleConfiguration,
+      ToggleStyle, Tone, Ui, alpha, character_palette, grow, mix, px,
     };
 
     use super::{Gallery, SIZES, Shown, line};
@@ -529,6 +536,27 @@ mod pages {
             ui.col(Style::new().w(px(200.0)), |ui| _ = ui.search_field(&mut self.query, "Search"));
           }),
 
+          // Day, month and year in the user's order in a window (ISO in the harness); typed, or
+          // stepped by the arrows and the stepper, up to the end of next year.
+          "Date picker" => Self::variants(ui, Shown::Plain, |ui| {
+            let end = Date::new(2027, 12, 31).unwrap();
+            DatePicker::new(&mut self.start).range(..=end).show(ui.a11y_label("Start"));
+          }),
+          "Date picker style" => Self::variants(ui, Shown::Plain, |ui| {
+            ui.date_picker_style(&FieldDatePickerStyle)
+              .a11y_label("Start")
+              .date_picker(&mut self.start);
+          }),
+
+          // A message field and its emoji button where the OS has a picker; a button takes
+          // focus by Tab only, so a click leaves it on the field.
+          "Character palette" => Self::variants(ui, Shown::Plain, |ui| {
+            ui.col(Style::new().w(px(200.0)), |ui| _ = ui.text_field(&mut self.message, "Message"));
+            if character_palette::available().is_ok() && ui.icon_button(Icon::SMILE).clicked {
+              ui.character_palette();
+            }
+          }),
+
           // Two fields plain by their column, the one after it in the window's style.
           "Text field style" => Self::variants(ui, Shown::Plain, |ui| {
             let col = Style::new().w(px(120.0)).gap(6.0);
@@ -693,7 +721,7 @@ mod pages {
     //! The layout blocks, built live: stacks, a grid, a spacer, dividers, a scroll view and an
     //! overlay.
 
-    use nimbo::{Axes, Float, Style, Ui, UnitPoint, grow, px};
+    use nimbo::{Align, Axes, ContentMarginPlacement, Float, Style, Ui, UnitPoint, grow, pct, px};
 
     use super::{Gallery, Shown, line, swatch};
 
@@ -735,6 +763,28 @@ mod pages {
             let area = Style::new().w(px(200.0)).h(px(60.0)).scroll(Axes::VERTICAL);
             ui.scroll_area(area, |ui| {
               (1..=8).for_each(|i| ui.text(format_args!("Line {i}"), t.label()))
+            });
+          }),
+
+          // Opens at its end, and stays there as lines come.
+          "Scroll anchor" => Self::variants(ui, Shown::Alone, |ui| {
+            let area = Style::new().w(px(200.0)).h(px(60.0));
+            ui.default_scroll_anchor(UnitPoint::BOTTOM).scroll_area(area, |ui| {
+              (1..=8).for_each(|i| ui.text(format_args!("Line {i}"), t.label()))
+            });
+          }),
+
+          "Content margins" => Self::variants(ui, Shown::Alone, |ui| {
+            let area = Style::new().w(px(260.0)).h(px(110.0)).pad_xy(8.0, 0.0);
+            let area = area.border(1.0, t.line()).bg(t.panel());
+            let ui = ui.content_margins([28.0, 0.0, 8.0, 0.0], ContentMarginPlacement::Automatic);
+            ui.scroll_area(area, |ui| {
+              (1..=8).for_each(|i| ui.text(format_args!("Line {i}"), t.label()));
+
+              let head = Style::new().w(pct(100.0)).h(px(28.0)).pad_xy(8.0, 0.0);
+              let head =
+                head.align(Align::Start, Align::Center).border(1.0, t.line()).bg(t.raised());
+              ui.float(Float::parent()).row(head, |ui| ui.text("Header", t.section()));
             });
           }),
 
@@ -1054,11 +1104,12 @@ mod pages {
     }
   }
   mod text {
-    //! The text blocks, built live: text styles, localized lines, truncation, underlines,
-    //! selectable text, a link, icons, a label's content and a photo.
+    //! The text blocks, built live: text styles, localized lines, truncation, underlines, styled
+    //! text, selectable text, a link, icons, a label's content and a photo.
 
     use nimbo::{
-      Content, ContentMode, Icon, Id, LinePattern, Style, TextStyle, TruncationMode, Ui, px, t, tn,
+      AttributedString, Attributes, Content, ContentMode, Design, Font, Icon, Id, LinePattern,
+      Style, TextStyle, TruncationMode, Ui, Weight, alpha, px, t, tn,
     };
 
     use super::{Gallery, Shown};
@@ -1103,6 +1154,39 @@ mod pages {
             }
 
             ui.text("struck", t.label().strikethrough(LinePattern::Solid));
+          }),
+          // A paragraph of runs, wrapping as one; code coloured as a highlighter would and a
+          // diff's lines on their grounds, selectable.
+          "Styled text" => Self::variants(ui, Shown::Alone, |ui| {
+            let a = Attributes::new();
+            let mut prose = AttributedString::new();
+            prose.push("Runs ", a).push("in bold", a.weight(Weight::Bold)).push(", ", a);
+            prose.push("italic", a.italic()).push(", ", a).push("colour", a.color(t.accent()));
+            prose.push(", ", a).push("code", a.design(Design::Monospaced)).push(", ", a);
+            prose.push("lines", a.underline(LinePattern::Solid)).push(" and ", a);
+            prose.push("grounds", a.background(alpha(t.warning(), 0.3)));
+            prose.push(" wrap as one paragraph.", a);
+
+            let (kw, name, lit) = (a.color(t.danger()), a.color(t.accent()), a.color(t.success()));
+            let mut code = AttributedString::new();
+            code.push("fn ", kw.weight(Weight::Bold)).push("main", name).push("() {\n  ", a);
+            code.push("let ", kw.weight(Weight::Bold)).push("n = ", a).push("42", lit);
+            code.push(";  ", a).push("// the answer", a.color(t.secondary()).italic());
+            code.push("\n}", a);
+
+            let (gone, added) =
+              (a.background(alpha(t.danger(), 0.18)), a.background(alpha(t.success(), 0.18)));
+            let mut diff = AttributedString::new();
+            diff.push("- let n = ", gone).push("41", a.background(alpha(t.danger(), 0.4)));
+            diff.push(";\n", gone).push("+ let n = ", added);
+            diff.push("42", a.background(alpha(t.success(), 0.4))).push(";", added);
+
+            let mono = TextStyle::new(Font::mono(12.0), t.text());
+            ui.col(Style::new().w(px(300.0)).gap(10.0), |ui| {
+              ui.text(&prose, t.body());
+              _ = ui.selectable_text(&code, mono);
+              ui.text(&diff, mono);
+            });
           }),
           "Selectable text" => Self::variants(ui, Shown::Plain, |ui| {
             ui.col(Style::new().w(px(300.0)), |ui| {
@@ -1209,8 +1293,8 @@ mod pages {
 }
 
 use nimbo::{
-  App, Bitmap, Config, Font, HelpStyle, Hotkey, List, Selection, Style, Tag, TextStyle, Ui, grow,
-  px,
+  App, Bitmap, Config, Date, Font, HelpStyle, Hotkey, List, Selection, Style, Tag, TextStyle, Ui,
+  grow, px,
 };
 
 pub use self::blocks::{BLOCKS, Block, GROUPS};
@@ -1254,6 +1338,10 @@ pub struct Gallery {
   pub name: String,
   pub key: String,
   pub query: String,
+  /// The character palette's field.
+  pub message: String,
+  /// The date pickers' date.
+  pub start: Date,
   /// The text field blocks' others, empty at first.
   pub notes: String,
   pub city: String,
@@ -1322,6 +1410,8 @@ impl Default for Gallery {
       name: "Alex".into(),
       key: "secret".into(),
       query: "Switches".into(),
+      message: "Lunch at noon?".into(),
+      start: Date::new(2026, 11, 27).unwrap(),
       notes: String::new(),
       city: String::new(),
       email: String::new(),
