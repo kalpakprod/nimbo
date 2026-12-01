@@ -21,8 +21,8 @@
 //! ```ignore
 //! let fs = FormStyle::plates(&ui.theme());
 //! ui.set_window_size(680.0, self.page.height());
-//! ui.id("tabs").toolbar_tabs(&fs, &mut self.page, &[TabItem::new(Page::General, Icon::GEAR, "General"), ..]);
-//! ui.id(("page", self.page as u8)).form_scroll(&fs, Style::new().grow(), |ui| ui.col(fs.page, |ui| {
+//! ui.id("tabs").toolbar_tabs(&fs, &mut self.page, &[Tag::new(Page::General, "General").icon(Icon::GEAR), ..]);
+//! ui.id(("page", self.page as u8)).form_scroll(&fs, Style::new().grow(), |ui| ui.col(fs.page(), |ui| {
 //!   ui.form_section(&fs, "Startup", |ui| {
 //!     let label = |ui: &mut Ui, s: TextStyle| {
 //!       ui.text("On launch", s);
@@ -37,88 +37,338 @@
 //! ```
 //!
 //! A disabled row ([Ui::disabled] on it) dims its label and disables every widget in it but its
-//! ⓘ or warning mark, whose tooltip reads all the same. The toolbar is a pick
+//! ⓘ or warning mark, dimmed with it, whose tooltip reads all the same. The toolbar is a pick
 //! ([Ui::pick_behavior]): a click, or the arrows while it has focus (Tab), choose a tab.
 
 use std::cell::Cell;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
-use super::icon::Icon;
+use super::a11y::LabeledPairRole;
 use super::theme::Theme;
 use super::widgets::MarkShift;
 use super::{
-  Align, Content, Cursor, Enabled, LabeledPairRole, Response, Role, Shadow, State, Style,
-  TextStyle, Ui, grow, px, rigid,
+  Align, Content, Cursor, Enabled, Response, Role, Shadow, State, Style, Tag, TextStyle, Ui, grow,
+  px, rigid,
 };
 use crate::locale::Localized;
 use crate::scene::{Color, Frame, Point, Quad, Rect, alpha, mix, rgb};
 use crate::text::{Font, Weight};
 
-/// A settings window's look; see the module's docs. Plain values, so an app adjusts one:
-/// `FormStyle { inset: [0.0, 0.0], ..FormStyle::plates(t) }`.
+/// A settings window's look; see the module's docs. Read and changed as the theme is:
+/// `FormStyle::plates(t).with_inset([0.0, 0.0])`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormStyle {
+  pub(crate) head: TextStyle,
+  pub(crate) note: TextStyle,
+  pub(crate) head_pad: [f32; 4],
+  pub(crate) subtitle: TextStyle,
+  pub(crate) subtitle_gap: f32,
+  pub(crate) foot_pad: [f32; 4],
+  pub(crate) group: Style,
+  pub(crate) row: Style,
+  pub(crate) pad_y: f32,
+  pub(crate) gap: f32,
+  pub(crate) divider: Color,
+  pub(crate) hairline: f32,
+  pub(crate) inset: [f32; 2],
+  pub(crate) label: TextStyle,
+  pub(crate) caption: TextStyle,
+  pub(crate) tile: Style,
+  pub(crate) tile_x: f32,
+  pub(crate) tile_text: TextStyle,
+  pub(crate) tile_icon: f32,
+  pub(crate) page: Style,
+  pub(crate) toolbar: Style,
+  pub(crate) title: TextStyle,
+  pub(crate) tab: Style,
+  pub(crate) tab_text: TextStyle,
+  pub(crate) tab_icon: f32,
+  pub(crate) tab_stroke: f32,
+  pub(crate) tab_on: Style,
+  pub(crate) tab_glass: Option<Glass>,
+  pub(crate) footer: Style,
+  pub(crate) bg: Color,
+  pub(crate) fade: f32,
+}
+
+impl FormStyle {
   /// A section's title, and the note at its right ("4 files · 2.2 GB").
-  pub head: TextStyle,
-  pub note: TextStyle,
+  pub const fn head(&self) -> TextStyle {
+    self.head
+  }
+
+  pub const fn with_head(self, head: TextStyle) -> Self {
+    Self { head, ..self }
+  }
+
+  pub const fn note(&self) -> TextStyle {
+    self.note
+  }
+
+  pub const fn with_note(self, note: TextStyle) -> Self {
+    Self { note, ..self }
+  }
+
   /// Around a section's title: top, right, bottom, left; in by the row's padding, so the title
   /// lines up with the labels. The page's first section has no top.
-  pub head_pad: [f32; 4],
+  pub const fn head_pad(&self) -> [f32; 4] {
+    self.head_pad
+  }
+
+  pub const fn with_head_pad(self, head_pad: [f32; 4]) -> Self {
+    Self { head_pad, ..self }
+  }
+
   /// A grey line under a section's title in its header ([Section]), this far below it.
-  pub subtitle: TextStyle,
-  pub subtitle_gap: f32,
+  pub const fn subtitle(&self) -> TextStyle {
+    self.subtitle
+  }
+
+  pub const fn with_subtitle(self, subtitle: TextStyle) -> Self {
+    Self { subtitle, ..self }
+  }
+
+  pub const fn subtitle_gap(&self) -> f32 {
+    self.subtitle_gap
+  }
+
+  pub const fn with_subtitle_gap(self, subtitle_gap: f32) -> Self {
+    Self { subtitle_gap, ..self }
+  }
+
   /// Around a section's footer ([Section::footer]): top, right, bottom, left.
-  pub foot_pad: [f32; 4],
+  pub const fn foot_pad(&self) -> [f32; 4] {
+    self.foot_pad
+  }
+
+  pub const fn with_foot_pad(self, foot_pad: [f32; 4]) -> Self {
+    Self { foot_pad, ..self }
+  }
+
   /// A section's plate of rows: fill and radius.
-  pub group: Style,
+  pub const fn group(&self) -> Style {
+    self.group
+  }
+
+  pub const fn with_group(self, group: Style) -> Self {
+    Self { group, ..self }
+  }
+
   /// A row's box: least height (of a first row; the others add the hairline), padding at the
   /// sides, gap between the tile, the label and the controls.
-  pub row: Style,
+  pub const fn row(&self) -> Style {
+    self.row
+  }
+
+  pub const fn with_row(self, row: Style) -> Self {
+    Self { row, ..self }
+  }
+
   /// Above and below the label and its description; the controls centre on the label's first
   /// line, as far from the row's top.
-  pub pad_y: f32,
+  pub const fn pad_y(&self) -> f32 {
+    self.pad_y
+  }
+
+  pub const fn with_pad_y(self, pad_y: f32) -> Self {
+    Self { pad_y, ..self }
+  }
+
   /// Between the controls at a row's right.
-  pub gap: f32,
+  pub const fn gap(&self) -> f32 {
+    self.gap
+  }
+
+  pub const fn with_gap(self, gap: f32) -> Self {
+    Self { gap, ..self }
+  }
+
   /// The hairline above every row but the first: its colour and thickness, in from the plate's
   /// left and right.
-  pub divider: Color,
-  pub hairline: f32,
-  pub inset: [f32; 2],
+  pub const fn divider(&self) -> Color {
+    self.divider
+  }
+
+  pub const fn with_divider(self, divider: Color) -> Self {
+    Self { divider, ..self }
+  }
+
+  pub const fn hairline(&self) -> f32 {
+    self.hairline
+  }
+
+  pub const fn with_hairline(self, hairline: f32) -> Self {
+    Self { hairline, ..self }
+  }
+
+  pub const fn inset(&self) -> [f32; 2] {
+    self.inset
+  }
+
+  pub const fn with_inset(self, inset: [f32; 2]) -> Self {
+    Self { inset, ..self }
+  }
+
   /// The label; it wraps (`label.line_limit(1)` keeps one line).
-  pub label: TextStyle,
+  pub const fn label(&self) -> TextStyle {
+    self.label
+  }
+
+  pub const fn with_label(self, label: TextStyle) -> Self {
+    Self { label, ..self }
+  }
+
   /// The grey description under a label; it wraps.
-  pub caption: TextStyle,
+  pub const fn caption(&self) -> TextStyle {
+    self.caption
+  }
+
+  pub const fn with_caption(self, caption: TextStyle) -> Self {
+    Self { caption, ..self }
+  }
+
   /// A row's leading tile ([FormRow::tile]): its box, centred in the row, [FormStyle::tile_x] in
   /// from the plate; its text, and an icon's size (in the text's colour).
-  pub tile: Style,
-  pub tile_x: f32,
-  pub tile_text: TextStyle,
-  pub tile_icon: f32,
+  pub const fn tile(&self) -> Style {
+    self.tile
+  }
+
+  pub const fn with_tile(self, tile: Style) -> Self {
+    Self { tile, ..self }
+  }
+
+  pub const fn tile_x(&self) -> f32 {
+    self.tile_x
+  }
+
+  pub const fn with_tile_x(self, tile_x: f32) -> Self {
+    Self { tile_x, ..self }
+  }
+
+  pub const fn tile_text(&self) -> TextStyle {
+    self.tile_text
+  }
+
+  pub const fn with_tile_text(self, tile_text: TextStyle) -> Self {
+    Self { tile_text, ..self }
+  }
+
+  pub const fn tile_icon(&self) -> f32 {
+    self.tile_icon
+  }
+
+  pub const fn with_tile_icon(self, tile_icon: f32) -> Self {
+    Self { tile_icon, ..self }
+  }
+
   /// The page under the toolbar: padding and the gap between sections.
-  pub page: Style,
+  pub const fn page(&self) -> Style {
+    self.page
+  }
+
+  pub const fn with_page(self, page: Style) -> Self {
+    Self { page, ..self }
+  }
+
   /// The toolbar of tabs, and a tab: its box, label, icon size and stroke, and the selected
   /// one: the tab on a raised tile (fill, hairline, shadow), or on a glass one when
   /// `tab_glass` is set, its icon and label in the accent. A grey tile under the pointer. Under
   /// a title bar the app draws ([crate::Config::unified]) the toolbar starts with the title,
   /// centred in a line as high as the title bar, and the tabs right under it, without the top
   /// padding.
-  pub toolbar: Style,
-  pub title: TextStyle,
-  pub tab: Style,
-  pub tab_text: TextStyle,
-  pub tab_icon: f32,
-  pub tab_stroke: f32,
-  pub tab_on: Style,
-  pub tab_glass: Option<Glass>,
+  pub const fn toolbar(&self) -> Style {
+    self.toolbar
+  }
+
+  pub const fn with_toolbar(self, toolbar: Style) -> Self {
+    Self { toolbar, ..self }
+  }
+
+  pub const fn title(&self) -> TextStyle {
+    self.title
+  }
+
+  pub const fn with_title(self, title: TextStyle) -> Self {
+    Self { title, ..self }
+  }
+
+  pub const fn tab(&self) -> Style {
+    self.tab
+  }
+
+  pub const fn with_tab(self, tab: Style) -> Self {
+    Self { tab, ..self }
+  }
+
+  pub const fn tab_text(&self) -> TextStyle {
+    self.tab_text
+  }
+
+  pub const fn with_tab_text(self, tab_text: TextStyle) -> Self {
+    Self { tab_text, ..self }
+  }
+
+  pub const fn tab_icon(&self) -> f32 {
+    self.tab_icon
+  }
+
+  pub const fn with_tab_icon(self, tab_icon: f32) -> Self {
+    Self { tab_icon, ..self }
+  }
+
+  pub const fn tab_stroke(&self) -> f32 {
+    self.tab_stroke
+  }
+
+  pub const fn with_tab_stroke(self, tab_stroke: f32) -> Self {
+    Self { tab_stroke, ..self }
+  }
+
+  pub const fn tab_on(&self) -> Style {
+    self.tab_on
+  }
+
+  pub const fn with_tab_on(self, tab_on: Style) -> Self {
+    Self { tab_on, ..self }
+  }
+
+  pub const fn tab_glass(&self) -> Option<Glass> {
+    self.tab_glass
+  }
+
+  pub const fn with_tab_glass(self, tab_glass: Option<Glass>) -> Self {
+    Self { tab_glass, ..self }
+  }
+
   /// The page's footer under the last plate ([Ui::form_footer]): its box, right-aligned buttons
   /// and their gap.
-  pub footer: Style,
+  pub const fn footer(&self) -> Style {
+    self.footer
+  }
+
+  pub const fn with_footer(self, footer: Style) -> Self {
+    Self { footer, ..self }
+  }
+
   /// The window's ground, under the page.
-  pub bg: Color,
+  pub const fn bg(&self) -> Color {
+    self.bg
+  }
+
+  pub const fn with_bg(self, bg: Color) -> Self {
+    Self { bg, ..self }
+  }
+
   /// How far the page's content fades out under the edges of its scroll area
   /// ([Ui::form_scroll], [Ui::fade_edges]); 0 for none.
-  pub fade: f32,
+  pub const fn fade(&self) -> f32 {
+    self.fade
+  }
+
+  pub const fn with_fade(self, fade: f32) -> Self {
+    Self { fade, ..self }
+  }
 }
 
 /// The selected toolbar tab as macOS 26's Liquid Glass in dark ([Theme::glass]), measured
@@ -128,15 +378,57 @@ pub struct FormStyle {
 /// glow from `#282828` that fades into the fill within 6 points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glass {
+  pub(crate) ground: Color,
+  pub(crate) fill: Color,
+  pub(crate) rim: Color,
+  pub(crate) light: Color,
+  pub(crate) glow: Color,
+}
+
+impl Glass {
   /// The bar under the tile.
-  pub ground: Color,
+  pub const fn ground(&self) -> Color {
+    self.ground
+  }
+
+  pub const fn with_ground(self, ground: Color) -> Self {
+    Self { ground, ..self }
+  }
+
   /// The tile inside its rim, opaque.
-  pub fill: Color,
+  pub const fn fill(&self) -> Color {
+    self.fill
+  }
+
+  pub const fn with_fill(self, fill: Color) -> Self {
+    Self { fill, ..self }
+  }
+
   /// The rim down the sides.
-  pub rim: Color,
+  pub const fn rim(&self) -> Color {
+    self.rim
+  }
+
+  pub const fn with_rim(self, rim: Color) -> Self {
+    Self { rim, ..self }
+  }
+
   /// The light along the top and bottom edges and the glow inside them, at their brightest.
-  pub light: Color,
-  pub glow: Color,
+  pub const fn light(&self) -> Color {
+    self.light
+  }
+
+  pub const fn with_light(self, light: Color) -> Self {
+    Self { light, ..self }
+  }
+
+  pub const fn glow(&self) -> Color {
+    self.glow
+  }
+
+  pub const fn with_glow(self, glow: Color) -> Self {
+    Self { glow, ..self }
+  }
 }
 
 impl Glass {
@@ -167,7 +459,7 @@ impl Glass {
 }
 
 /// A row's piece of a section's plate, as a grouped form's row and a grouped list's
-/// ([super::ListStyle::Grouped]) draw it: a fill over the whole piece, rounded where the plate
+/// ([super::InsetGroupedListStyle]) draw it: a fill over the whole piece, rounded where the plate
 /// is (`radii`), and the hairline at its top, [FormStyle::inset] in from the plate's sides.
 #[derive(Clone, Copy)]
 pub(crate) struct Piece {
@@ -246,9 +538,9 @@ impl FormStyle {
 
     Self {
       head: TextStyle::new(t.bold, t.text).line_limit(1),
-      note: TextStyle::new(small, t.muted).nowrap(),
+      note: TextStyle::new(small, t.secondary).nowrap(),
       head_pad: [20.0, 10.0, 10.0, 10.0],
-      subtitle: TextStyle::new(small, t.muted).line_h(14.0),
+      subtitle: TextStyle::new(small, t.secondary).line_h(14.0),
       subtitle_gap: 1.5,
       foot_pad: [6.0, 10.0, 0.0, 10.0],
       group: Style::new().w(grow()).bg(t.plate).radius(12.0),
@@ -259,11 +551,14 @@ impl FormStyle {
       hairline: 1.0,
       inset: [10.0, 10.0],
       label: TextStyle::new(t.font, t.text).line_h(16.0),
-      caption: TextStyle::new(small, t.muted).line_h(14.0),
+      caption: TextStyle::new(small, t.secondary).line_h(14.0),
       tile: Style::new().w(px(h)).h(px(h)).center().radius(6.0).bg(t.raised),
       tile_x: 12.0,
-      tile_text: TextStyle::new(Font { size: 11.0, ..t.font }.weight(Weight::Semibold), t.muted)
-        .nowrap(),
+      tile_text: TextStyle::new(
+        Font { size: 11.0, ..t.font }.weight(Weight::Semibold),
+        t.secondary,
+      )
+      .nowrap(),
       tile_icon: (h * 0.6).round(),
       page: Style::new().w(grow()).pads([12.0, 20.0, 20.0, 20.0]).gap(10.0),
       toolbar: Style::new()
@@ -273,9 +568,9 @@ impl FormStyle {
         .center()
         .bg(t.bg)
         .borders([0.0, 0.0, 0.5, 0.0], toolbar_line),
-      title: TextStyle::new(t.bold, t.muted).nowrap(),
+      title: TextStyle::new(t.bold, t.secondary).nowrap(),
       tab,
-      tab_text: TextStyle::new(Font { size: 11.0, ..t.font }.weight(Weight::Medium), t.muted)
+      tab_text: TextStyle::new(Font { size: 11.0, ..t.font }.weight(Weight::Medium), t.secondary)
         .nowrap(),
       tab_icon: 26.0,
       tab_stroke: 1.4,
@@ -339,8 +634,8 @@ impl<'s> FormRow<'s> {
   }
 
   /// A tile before the label, as SwiftUI's `Label`'s icon: letters (an account's initials) in
-  /// [FormStyle::tile_text], an [Icon] [FormStyle::tile_icon] points square in its colour, or
-  /// what a closure builds.
+  /// [FormStyle::tile_text], an [Icon](super::Icon) [FormStyle::tile_icon] points square in its
+  /// colour, or what a closure builds.
   pub fn tile(self, tile: impl Into<Content<'s>>) -> Self {
     Self { tile: tile.into(), ..self }
   }
@@ -354,26 +649,10 @@ impl<'s> FormRow<'s> {
   /// let row = FormRow::new("Turn off below 50%").footer(|ui: &mut Ui, _: TextStyle| {
   ///   ui.disabled(!on).slider(&mut level, 10.0..=90.0);
   /// });
-  /// ui.form_row(&fs, row, |ui| ui.toggle(&mut on, ""));
+  /// ui.form_row(&fs, row, |ui| ui.toggle(&mut on, ()));
   /// ```
   pub fn footer(self, footer: impl Into<Content<'s>>) -> Self {
     Self { footer: footer.into(), ..self }
-  }
-}
-
-/// A toolbar tab ([Ui::toolbar_tabs]): its value, icon and label, as SwiftUI's
-/// `.tabItem { Label(label, systemImage:) }` and `.tag(value)`; `const`, so a toolbar is a
-/// constant.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TabItem<'s, T> {
-  pub value: T,
-  pub icon: Icon,
-  pub label: &'s str,
-}
-
-impl<'s, T> TabItem<'s, T> {
-  pub const fn new(value: T, icon: Icon, label: &'s str) -> Self {
-    Self { value, icon, label }
   }
 }
 
@@ -433,7 +712,8 @@ impl Ui<'_> {
 
   /// A section: its header ([Section], or a title) over a plate of the rows `rows` builds
   /// ([Ui::form_row]), its footer under it, as SwiftUI's `Section { } header: { } footer: { }`
-  /// in a grouped form. An empty header shows none.
+  /// in a grouped form. An empty header shows none. [Ui::disabled] on it dims its header and
+  /// footer as a disabled control, and disables its rows ([Ui::form_row]).
   pub fn form_section<'s, R>(
     &mut self,
     fs: &FormStyle,
@@ -444,11 +724,13 @@ impl Ui<'_> {
     // The page's first section starts at the page's top; the others 30 under the plate above.
     let first = self.child_count() == 0;
     let id = self.take_id();
+    let off = !self.environment_value::<Enabled>().0;
+    let dim = if off { self.theme().disabled } else { 1.0 };
     self.with_id(id).col(Style::new().w(grow()), |ui| {
       if !header.is_empty() {
         let [top, r, b, l] = fs.head_pad;
         let head = Style::new().w(grow()).pads([if first { 0.0 } else { top }, r, b, l]);
-        let head = head.gap(12.0).align(Align::Start, Align::Center);
+        let head = head.gap(12.0).align(Align::Start, Align::Center).opacity(dim);
         let line = ui.head_line(&fs);
         ui.row(head.min_h(line), |ui| header.build(ui.with_id(id.key("header")), fs.head));
       }
@@ -466,7 +748,7 @@ impl Ui<'_> {
       }
 
       if !footer.is_empty() {
-        let pad = Style::new().w(grow()).pads(fs.foot_pad);
+        let pad = Style::new().w(grow()).pads(fs.foot_pad).opacity(dim);
         ui.col(pad, |ui| footer.build(ui.with_id(id.key("footer")), fs.caption));
       }
     })
@@ -624,9 +906,10 @@ impl Ui<'_> {
   /// toggles it; it starts collapsed and keeps its state under its id, the chevron
   /// `id.key("chevron")`. The rows show and go at once, not sliding as SwiftUI's. Disabled
   /// ([Ui::disabled] on it or a container around it), it dims, takes no focus and doesn't toggle.
-  /// Assistive technology reads a button named by the label's plain texts, described by the
-  /// description's, [State::Expanded] while open, disabled with it; the button holds them, so their
-  /// other elements (a badge) are not read. `changed` when it toggled.
+  /// Assistive technology reads a disclosure triangle ([Ui::disclosure_behavior]) named by the
+  /// label's plain texts, described by the description's, on and [State::Expanded] while open,
+  /// disabled with it; it holds them, so their other elements (a badge) are not read. `changed`
+  /// when it toggled.
   pub fn form_disclosure<R>(
     &mut self,
     fs: &FormStyle,
@@ -645,18 +928,17 @@ impl Ui<'_> {
   ) -> Response {
     let (id, t) = (self.take_id(), self.theme());
     // Disabled before the behaviour: it reads so and lets go of the focus.
-    let b = self.button_behavior(id);
+    let mut open = self.state::<Disclosed>(id).0;
+    let b = self.disclosure_behavior(id, &mut open);
+    self.state::<Disclosed>(id).0 = open;
     let (off, clicked, pressed) = (b.disabled, b.clicked, b.pressed);
-    let open = self.state::<Disclosed>(id);
-    open.0 ^= clicked;
-    let open = open.0;
     let turn = self.animate(id.key("turn"), if open { 1.0 } else { 0.0 }, t.fade);
     let style = match off {
       true => fs.row.hit(),
       false => fs.row.hit().tab_focusable().cursor(Cursor::Pointer),
     };
 
-    let ink = if off { t.tertiary } else { t.muted };
+    let ink = if off { t.tertiary } else { t.secondary };
     let row = FormRow { pressed, ..row };
     let fs = FormStyle { row: style, ..*fs };
     let mut r = self.with_id(id).form_row(&fs, row, |ui| {
@@ -665,7 +947,8 @@ impl Ui<'_> {
         .allows_hit_testing(false)
         .canvas(Style::new().w(px(14.0)).h(px(14.0)), move |f, r| chevron(f, r, turn, ink))
     });
-    self.a11y(id, Role::Button).state(State::Expanded, open);
+    // The row records itself by the same id: the behaviour's role again.
+    self.a11y(id, Role::DisclosureTriangle);
 
     if open {
       rows(self);
@@ -708,19 +991,20 @@ impl Ui<'_> {
     r
   }
 
-  /// A toolbar of tabs, one per [TabItem], centred, as a `TabView` of `.tabItem`s in a `Settings`
-  /// scene: the icon over the label, the one equal to `cur` raised on a tile, in the accent
-  /// ([FormStyle::tab_on]); no hover fill, as System Settings' toolbar, only the pointing hand. A
-  /// click picks a tab; so do Left and Right while the toolbar has focus (Tab gives it, ringing the
-  /// selected tab). `changed` when `cur` changed. Tabs are `id.key(i)`. Under a title bar the app
-  /// draws ([Ui::titlebar]) the window's title tops it, and a press on it anywhere but a tab moves
-  /// the window. The page under it is the app's: keyed by its tab (`ui.id(("page", tab))`), each
-  /// tab's widgets keep their own state, so a switch doesn't slide from another tab's on a change.
+  /// A toolbar of tabs, one per [Tag], centred, as a `TabView` of `.tabItem`s in a `Settings`
+  /// scene: the icon ([Tag::icon]) over the label, the one equal to `cur` raised on a tile, in the
+  /// accent ([FormStyle::tab_on]); no hover fill, as System Settings' toolbar, only the pointing
+  /// hand. A click picks a tab; so do Left and Right while the toolbar has focus (Tab gives it,
+  /// ringing the selected tab). `changed` when `cur` changed. Tabs are `id.key(i)`. Under a title
+  /// bar the app draws ([Ui::titlebar]) the window's title tops it, and a press on it anywhere but
+  /// a tab moves the window. The page under it is the app's: keyed by its tab (`ui.id(("page",
+  /// tab))`), each tab's widgets keep their own state, so a switch doesn't slide from another tab's
+  /// on a change.
   pub fn toolbar_tabs<T: PartialEq + Copy>(
     &mut self,
     fs: &FormStyle,
     cur: &mut T,
-    items: &[TabItem<'_, T>],
+    items: &[Tag<'_, T>],
   ) -> Response {
     let fs = *fs;
     let (t, key) = (self.theme(), self.window_focused());
@@ -756,7 +1040,7 @@ impl Ui<'_> {
       }
 
       r = ui.with_id(id).row(bar, |ui| {
-        for (i, &TabItem { value: v, icon, label }) in items.iter().enumerate() {
+        for (i, &Tag { value: v, icon, label, .. }) in items.iter().enumerate() {
           let tab = id.key(i);
           let on = v == *cur;
           // No hover fill, as System Settings' toolbar: the pointing hand says it's a tab.
@@ -783,7 +1067,10 @@ impl Ui<'_> {
           let s = b.pointer(tile);
           ui.with_id(tab).canvas_col(s, paint, |ui| {
             // Canvases draw past the bar's opacity: the icon dims itself.
-            ui.disabled(b.disabled).icon(icon.default_stroke(fs.tab_stroke), fs.tab_icon, color);
+            if let Some(icon) = icon {
+              ui.disabled(b.disabled).icon(icon.default_stroke(fs.tab_stroke), fs.tab_icon, color);
+            }
+
             ui.text(label, fs.tab_text.color(color));
           });
         }
@@ -799,7 +1086,7 @@ impl Ui<'_> {
 struct Disclosed(bool);
 
 /// A chevron pointing right in the middle of `r`, `turn` of the way to pointing down.
-fn chevron(f: &mut Frame, r: Rect, turn: f32, color: Color) {
+pub(crate) fn chevron(f: &mut Frame, r: Rect, turn: f32, color: Color) {
   let (c, (sin, cos)) =
     (Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0), (turn * FRAC_PI_2).sin_cos());
   let at = |x: f32, y: f32| Point::new(c.x + x * cos - y * sin, c.y + x * sin + y * cos);
@@ -810,15 +1097,14 @@ fn chevron(f: &mut Frame, r: Rect, turn: f32, color: Color) {
 mod tests {
   use std::time::Duration;
 
-  use keyboard_types::{Modifiers, NamedKey};
-
   use super::*;
   use crate::app::App;
-  use crate::harness::{Harness, mac_titlebar};
+  use crate::harness::mac_titlebar;
   use crate::keys::Key;
   use crate::scene::{Point, Size};
   use crate::ui::layout::Kind;
-  use crate::ui::{ControlSize, Id, LinePattern, Tag, Tone};
+  use crate::ui::{ControlSize, Icon, Id, LinePattern, SegmentedPickerStyle, Tone};
+  use crate::{Harness, Modifiers, NamedKey};
 
   /// A section of one row and a footer with the "?" alone, nothing named.
   #[derive(Default)]
@@ -830,7 +1116,7 @@ mod tests {
       ui.col(fs.page, |ui| {
         ui.form_section(&fs, "Section", |ui| {
           ui.disabled(true)
-            .form_row(&fs, FormRow::new("Row"), |ui| ui.id("t").toggle(&mut self.0, ""));
+            .form_row(&fs, FormRow::new("Row"), |ui| ui.id("t").toggle(&mut self.0, ()));
         });
         ui.form_footer(&fs, |_| {});
       });
@@ -870,8 +1156,11 @@ mod tests {
         ui.id("beta").badge("Beta", Tone::Neutral);
       };
       let control = |ui: &mut Ui, id: &str| match ctl {
-        Ctl::Switch => ui.id(id).toggle(&mut false, ""),
-        Ctl::Segments => ui.id(id).segmented(&mut 0, &[Tag::new(0, "Light"), Tag::new(1, "Dark")]),
+        Ctl::Switch => ui.id(id).toggle(&mut false, ()),
+        Ctl::Segments => {
+          let options = [Tag::new(0, "Light"), Tag::new(1, "Dark")];
+          ui.picker_style(&SegmentedPickerStyle).id(id).picker(&mut 0, &options)
+        }
         Ctl::Use => ui.id(id).button("Use"),
       };
 
@@ -899,7 +1188,7 @@ mod tests {
       ui.col(fs.page, |ui| {
         ui.form_section(&fs, Section::default(), |ui| {
           let row = FormRow::new("Switch").caption("What it does");
-          ui.id("switch").form_row(&fs, row, |ui| ui.toggle(&mut false, ""));
+          ui.id("switch").form_row(&fs, row, |ui| ui.toggle(&mut false, ()));
 
           let tall = |ui: &mut Ui, id: &str| {
             let slot = Style::new().h(px(row_h)).align(Align::Center, Align::Center);
@@ -1025,7 +1314,7 @@ mod tests {
     fn view(&mut self, ui: &mut Ui) {
       ui.set_theme(Theme::PLATES_LIGHT);
       let fs = FormStyle::plates(&ui.theme());
-      let muted = ui.theme().muted;
+      let muted = ui.theme().secondary;
 
       // With `widgets` an icon and a button after the texts.
       let caption = |wer: &'static str, widgets: bool| {
@@ -1136,7 +1425,7 @@ mod tests {
   }
 
   /// A click opens it, its rows under it and its chevron turning down; Space while focused
-  /// closes it; assistive technology reads a button expanded or not.
+  /// closes it; assistive technology reads a disclosure triangle expanded or not.
   #[test]
   fn a_disclosure_opens_by_click_and_closes_by_space() {
     let mut h = Harness::new(Fold::default(), Size::new(400.0, 300.0), 2.0);
@@ -1145,7 +1434,10 @@ mod tests {
     let read =
       |h: &Harness<Fold>| h.a11y().lines().find(|l| l.contains("Other models")).map(str::to_owned);
     assert!(h.rect(Id::of("a")).is_none(), "collapsed at first");
-    assert_eq!(read(&h).as_deref().map(str::trim), Some(r#"button "Other models" desc "2 more""#));
+    assert_eq!(
+      read(&h).as_deref().map(str::trim),
+      Some(r#"disclosure triangle "Other models" off desc "2 more""#)
+    );
     let (r, c) = (h.rect(fold).unwrap(), h.rect(fold.key("chevron")).unwrap());
     let chevron = |h: &mut Harness<Fold>| {
       let img = h.render();
@@ -1163,7 +1455,7 @@ mod tests {
     assert!(r.y + r.h <= a.y && a.y + a.h <= b.y, "its rows under it: {r:?} {a:?} {b:?}");
     assert_eq!(
       read(&h).as_deref().map(str::trim),
-      Some(r#"button "Other models" expanded desc "2 more""#)
+      Some(r#"disclosure triangle "Other models" on expanded desc "2 more""#)
     );
     let down = chevron(&mut h);
     assert!(right.0 < right.1 && down.1 < down.0, "the chevron turned: {right:?} {down:?}");
@@ -1298,13 +1590,13 @@ mod tests {
     h.set_focus(Some(fold));
     for _ in 0..3 {
       h.key(NamedKey::Tab, Modifiers::empty());
-      assert_ne!(h.focused(), Some(off), "out of the Tab order");
+      assert_ne!(h.focus_id(), Some(off), "out of the Tab order");
     }
 
     h.set_focus(Some(fold));
     h.app_mut().1 = true;
     h.frame();
-    assert_eq!(h.focused(), None, "the focus let go");
+    assert_eq!(h.focus_id(), None, "the focus let go");
     assert!(read(&h, "\"Other models\"").contains("disabled"));
     h.key(Key::Char(' '), Modifiers::empty());
     h.frame();
@@ -1318,30 +1610,31 @@ mod tests {
     fn view(&mut self, ui: &mut Ui) {
       ui.set_theme(Theme::PLATES_LIGHT);
       let fs = FormStyle::plates(&ui.theme());
-      let tabs = [TabItem::new(0, Icon::GEAR, "General"), TabItem::new(1, Icon::INFO, "About")];
+      let tabs = [Tag::new(0, "General").icon(Icon::GEAR), Tag::new(1, "About").icon(Icon::INFO)];
       ui.col(Style::new().grow().bg(fs.bg), |ui| {
         ui.disabled(self.0).id("bar").toolbar_tabs(&fs, &mut 0, &tabs);
       });
     }
   }
 
-  /// A section titled by a string, one with a header built of a title and a note and a footer,
-  /// and one with an empty title.
-  struct Sections;
+  /// A section titled by a string, one with a header built of a title and a note and a footer
+  /// (disabled when `.0`), and one with an empty title.
+  struct Sections(bool);
 
   impl App for Sections {
     fn view(&mut self, ui: &mut Ui) {
       ui.set_theme(Theme::PLATES_LIGHT);
       let fs = FormStyle::plates(&ui.theme());
-      ui.col(fs.page, |ui| {
+      ui.col(fs.page.bg(fs.bg), |ui| {
         ui.id("a").form_section(&fs, "Startup", |ui| ui.form_row(&fs, FormRow::new("A"), |_| {}));
         let head = |ui: &mut Ui, s: TextStyle| {
-          ui.text("Storage", s);
+          ui.id("title").text("Storage", s);
           ui.spacer();
           ui.id("note").text("640 MB used", fs.note);
         };
         let section = Section::new(head).footer("Kept until you clear it.");
-        ui.id("b").form_section(&fs, section, |ui| ui.form_row(&fs, FormRow::new("B"), |_| {}));
+        let b = ui.disabled(self.0).id("b");
+        b.form_section(&fs, section, |ui| ui.form_row(&fs, FormRow::new("B"), |_| {}));
         ui.id("c")
           .form_section(&fs, "", |ui| ui.id("row").form_row(&fs, FormRow::new("C"), |_| {}));
       });
@@ -1352,7 +1645,7 @@ mod tests {
   /// plate in the caption's style; an empty title shows no header.
   #[test]
   fn a_section_has_a_header_and_a_footer() {
-    let mut h = Harness::new(Sections, Size::new(400.0, 400.0), 1.0);
+    let mut h = Harness::new(Sections(false), Size::new(400.0, 400.0), 1.0);
     h.frame();
     let (title, note) = (h.rect(Id::of("b").key("header")), h.rect(Id::of("note")).unwrap());
     assert!(title.is_none(), "a built header has no text of its own");
@@ -1369,6 +1662,23 @@ mod tests {
     let (c, row) = (h.rect(Id::of("c")).unwrap(), h.rect(Id::of("row")).unwrap());
     assert_eq!(c.y, row.y, "no header");
     assert!(h.rect(Id::of("a").key("header")).is_some());
+  }
+
+  /// A disabled section dims its header, title and note alike, and its footer, as a disabled
+  /// control: each lighter on the page than enabled.
+  #[test]
+  fn a_disabled_section_dims_its_header_and_footer() {
+    let darkest = |off: bool, id: Id| {
+      let mut h = Harness::new(Sections(off), Size::new(400.0, 400.0), 2.0);
+      h.frame();
+      let (r, img) = (h.rect(id).unwrap(), h.render());
+      let px = (0..(r.w * 2.0) as i32).flat_map(|x| (0..(r.h * 2.0) as i32).map(move |y| (x, y)));
+      px.map(|(x, y)| img.pixel(r.x + x as f32 / 2.0, r.y + y as f32 / 2.0)[0]).min().unwrap()
+    };
+    for id in [Id::of("title"), Id::of("note"), Id::of("b").key("footer")] {
+      let (on, off) = (darkest(false, id), darkest(true, id));
+      assert!(off > on + 30, "{id:?}: {on} enabled, {off} disabled");
+    }
   }
 
   #[test]
@@ -1392,7 +1702,7 @@ mod tests {
     impl App for Unnamed {
       fn view(&mut self, ui: &mut Ui) {
         let fs = FormStyle::plates(&ui.theme());
-        ui.toolbar_tabs(&fs, &mut 0, &[TabItem::new(0, Icon::GEAR, "General")]);
+        ui.toolbar_tabs(&fs, &mut 0, &[Tag::new(0, "General").icon(Icon::GEAR)]);
       }
     }
 
@@ -1430,5 +1740,90 @@ mod tests {
     assert!(h.rt.drags_window(Point::new(150.0, 16.0)), "the title line drags the window");
     assert!(h.rt.drags_window(Point::new(5.0, tab.y + 10.0)), "so does the bar beside the tabs");
     assert!(!h.rt.drags_window(Point::new(tab.x + 10.0, tab.y + 10.0)), "a tab is clicked");
+  }
+
+  #[test]
+  fn every_with_sets_its_field() {
+    let t = FormStyle::plates(&Theme::PLATES_LIGHT)
+      .with_head(TextStyle::new(Font::mono(0.0), rgb(0)))
+      .with_note(TextStyle::new(Font::mono(1.0), rgb(1)))
+      .with_head_pad([2.0, 0.5, 1.0, 1.5])
+      .with_subtitle(TextStyle::new(Font::mono(3.0), rgb(3)))
+      .with_subtitle_gap(4.5)
+      .with_foot_pad([5.0, 0.5, 1.0, 1.5])
+      .with_group(Style::new().pad(6.0))
+      .with_row(Style::new().pad(7.0))
+      .with_pad_y(8.5)
+      .with_gap(9.5)
+      .with_divider(rgb(11))
+      .with_hairline(11.5)
+      .with_inset([12.0, 0.5])
+      .with_label(TextStyle::new(Font::mono(13.0), rgb(13)))
+      .with_caption(TextStyle::new(Font::mono(14.0), rgb(14)))
+      .with_tile(Style::new().pad(15.0))
+      .with_tile_x(16.5)
+      .with_tile_text(TextStyle::new(Font::mono(17.0), rgb(17)))
+      .with_tile_icon(18.5)
+      .with_page(Style::new().pad(19.0))
+      .with_toolbar(Style::new().pad(20.0))
+      .with_title(TextStyle::new(Font::mono(21.0), rgb(21)))
+      .with_tab(Style::new().pad(22.0))
+      .with_tab_text(TextStyle::new(Font::mono(23.0), rgb(23)))
+      .with_tab_icon(24.5)
+      .with_tab_stroke(25.5)
+      .with_tab_on(Style::new().pad(26.0))
+      .with_tab_glass(None)
+      .with_footer(Style::new().pad(28.0))
+      .with_bg(rgb(30))
+      .with_fade(30.5);
+    assert_eq!(
+      t,
+      FormStyle {
+        head: TextStyle::new(Font::mono(0.0), rgb(0)),
+        note: TextStyle::new(Font::mono(1.0), rgb(1)),
+        head_pad: [2.0, 0.5, 1.0, 1.5],
+        subtitle: TextStyle::new(Font::mono(3.0), rgb(3)),
+        subtitle_gap: 4.5,
+        foot_pad: [5.0, 0.5, 1.0, 1.5],
+        group: Style::new().pad(6.0),
+        row: Style::new().pad(7.0),
+        pad_y: 8.5,
+        gap: 9.5,
+        divider: rgb(11),
+        hairline: 11.5,
+        inset: [12.0, 0.5],
+        label: TextStyle::new(Font::mono(13.0), rgb(13)),
+        caption: TextStyle::new(Font::mono(14.0), rgb(14)),
+        tile: Style::new().pad(15.0),
+        tile_x: 16.5,
+        tile_text: TextStyle::new(Font::mono(17.0), rgb(17)),
+        tile_icon: 18.5,
+        page: Style::new().pad(19.0),
+        toolbar: Style::new().pad(20.0),
+        title: TextStyle::new(Font::mono(21.0), rgb(21)),
+        tab: Style::new().pad(22.0),
+        tab_text: TextStyle::new(Font::mono(23.0), rgb(23)),
+        tab_icon: 24.5,
+        tab_stroke: 25.5,
+        tab_on: Style::new().pad(26.0),
+        tab_glass: None,
+        footer: Style::new().pad(28.0),
+        bg: rgb(30),
+        fade: 30.5
+      }
+    );
+  }
+
+  #[test]
+  fn every_glass_with_sets_its_colour() {
+    let t = FormStyle::plates(&Theme::PLATES_DARK)
+      .tab_glass()
+      .unwrap()
+      .with_ground(rgb(1))
+      .with_fill(rgb(2))
+      .with_rim(rgb(3))
+      .with_light(rgb(4))
+      .with_glow(rgb(5));
+    assert_eq!(t, Glass { ground: rgb(1), fill: rgb(2), rim: rgb(3), light: rgb(4), glow: rgb(5) });
   }
 }

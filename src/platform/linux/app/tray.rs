@@ -9,14 +9,17 @@
 //! The icon is a template, served by name (`IconName`) as an SVG the panel fills with its own
 //! text colour ([TrayIcon::svg]), so it follows the panel and not the app's appearance (Kubuntu's
 //! panel is dark over light apps): Plasma by its colour scheme stylesheet, GNOME's AppIndicator
-//! by the `-symbolic` name. The SVG goes in the user's icons ([crate::desktop::tray_icon]) with
+//! by the `-symbolic` name. The SVG goes in the user's icons (`platform::write::tray_icon`) with
 //! no `IconThemePath`: Plasma 5 colours an icon from that path with the apps' colours, one it
 //! finds itself with the panel's. Plasma draws an item's icon once, so it is sent again a moment
 //! after Plasma's settings change ([follow_plasma]). `IconPixmap` (ARGB in network order, at 22
 //! and 44 px) is the fallback for a host that reads no names, white on a dark appearance or
 //! GNOME (its top bar is dark in either), black on a light one, painted again as the appearance
 //! changes ([repaint]).
-//! `ItemIsMenu`: a click opens the menu. Panels ask `AboutToShow` as it opens
+//! `ItemIsMenu`: a click opens the menu; once the app takes clicks
+//! ([crate::tray::Tray::on_click]) it is false, and `Activate(x, y)` (a left click) goes to the
+//! app with its point, the menu opening on a right click as the host shows it (`ContextMenu`
+//! fails, so it does). Panels ask `AboutToShow` as it opens
 //! ([crate::tray::Tray::on_open] runs then) and fetch the layout; a menu set while it is open
 //! waits until it closes (`Event` "closed" on the root, or a click), until the host fetches it
 //! whole, or at the latest until it opens next, as hosts don't all send "closed". Each menu set
@@ -32,10 +35,11 @@ use std::sync::OnceLock;
 
 use super::super::dbus::{self, Gv, V, VTable};
 use super::super::dl::fns;
-use super::super::{Fp, P, S, connect, lib, load};
+use super::super::{Fp, P, S, connect, lib, load, settings};
 use super::menu::{self, nodes};
-use crate::tray::{Menu, Set, State, TrayIcon};
-use crate::{desktop, paths, platform};
+use crate::geom::Rect;
+use crate::tray::{Set, State, TrayIcon, window};
+use crate::{Menu, paths, platform};
 
 const SNI: &str = "org.kde.StatusNotifierItem";
 const SNI_PATH: &str = "/StatusNotifierItem";
@@ -121,6 +125,8 @@ struct Inner {
   /// none.
   title: RefCell<String>,
   menu: RefCell<Menu<usize>>,
+  /// The point of the last click ([Tray::frame]).
+  clicked: Cell<Option<Rect>>,
   revision: Cell<u32>,
   /// What the menu's numbers ([menu::nodes]) are past the root's on the bus.
   base: Cell<i32>,
@@ -169,6 +175,7 @@ impl Tray {
       tooltip: RefCell::new(tooltip.into()),
       title: RefCell::default(),
       menu: RefCell::default(),
+      clicked: Cell::new(None),
       revision: Cell::new(1),
       base: Cell::new(0),
       state: State::default(),
@@ -220,7 +227,7 @@ impl Tray {
   fn paint(&self, icon: &TrayIcon) {
     let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("GNOME"));
     let boxed = ["FLATPAK_ID", "SNAP"].iter().any(|v| std::env::var_os(v).is_some());
-    let tint = if gnome || platform::appearance().scheme.is_dark() { [255; 3] } else { [0; 3] };
+    let tint = if gnome || settings::system().scheme.is_dark() { [255; 3] } else { [0; 3] };
     let pixmap = |side: u32| {
       let rgba = icon.pixels(side, tint);
       let argb = rgba.chunks(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
@@ -235,7 +242,7 @@ impl Tray {
     static FIRST: std::sync::Once = std::sync::Once::new();
     let (data, id, mut first) = (paths::data_dir(""), super::info().id, false);
     FIRST.call_once(|| first = true);
-    let name = desktop::tray_icon(&data, id, &icon.svg(SIDES[1], tint), first);
+    let name = platform::write::tray_icon(&data, id, &icon.svg(SIDES[1], tint), first);
     if let (Err(e), true) = (&name, first) {
       eprintln!("nimbo: the tray icon goes as pixels, its file was not written: {e}");
     }
@@ -264,6 +271,28 @@ impl Tray {
     if let Set::Build = self.0.state.set_menu(menu, false) {
       self.apply(menu.clone());
     }
+  }
+
+  /// A left click goes to the app from now on: `ItemIsMenu` turns false, which a host reads as
+  /// the item shows (and Plasma as it changes), so it calls `Activate` instead of the menu.
+  pub fn clicks(&self) {
+    let changed = V::dict(vec![("ItemIsMenu", V::B(false))]);
+    let args = V::Tuple(vec![V::s(SNI), changed, V::Array("s", Vec::new())]);
+    self.emit(SNI_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged", args);
+  }
+
+  /// The point the last click came with: a panel tells no frame.
+  pub fn frame(&self) -> Option<Rect> {
+    self.0.clicked.get()
+  }
+
+  /// `Activate` at `x`, `y` (the panel's pixels): a left click, the app's from its point in
+  /// points.
+  fn activate(&self, x: i32, y: i32) {
+    let z = settings::zoom();
+    let frame = Rect::new(x as f32 / z, y as f32 / z, 0.0, 0.0);
+    self.0.clicked.set(Some(frame));
+    self.0.state.clicked(self, frame);
   }
 
   /// Serves `menu` from now on, a new revision the host is told of. The same items keep their
@@ -331,6 +360,7 @@ impl Tray {
         self.closed();
       }
       "closed" if id == 0 => self.closed(),
+      "opened" if id == 0 => window::close_all(),
       _ => {}
     }
   }
@@ -392,7 +422,7 @@ impl Tray {
         let tip = V::S(self.0.tooltip.borrow().clone());
         Some(V::Tuple(vec![V::s(""), V::Array("(iiay)", Vec::new()), tip, V::s("")]))
       }
-      (SNI, "ItemIsMenu") => Some(V::B(true)),
+      (SNI, "ItemIsMenu") => Some(V::B(!self.0.state.clicks())),
       (SNI, "Menu") => Some(V::O(MENU_PATH.into())),
       (MENU, "Version") => Some(V::U(3)),
       (MENU, "TextDirection") => s("ltr"),
@@ -404,9 +434,14 @@ impl Tray {
 
   fn call(&self, iface: &str, method: &str, args: &Gv, inv: P) {
     let ints = |v: Gv| (0..v.len()).map(|i| v.child(i).i32()).collect::<Vec<_>>();
+    let tint = icon_tint();
     let out = match (iface, method) {
       // A host shows the menu itself when the item can't do these (Plasma calls `Activate` on
       // a click whatever `ItemIsMenu` says, and opens the menu when it fails).
+      (SNI, "Activate") if self.0.state.clicks() => {
+        dbus::reply(inv, V::Tuple(Vec::new()));
+        return self.activate(args.child(0).i32(), args.child(1).i32());
+      }
       (SNI, "Activate" | "ContextMenu") => {
         return dbus::fail(inv, "org.freedesktop.DBus.Error.NotSupported", "the menu opens");
       }
@@ -426,7 +461,7 @@ impl Tray {
         let Some(id) = self.index(parent, n.len()) else {
           return dbus::fail(inv, "org.freedesktop.DBus.Error.InvalidArgs", "no such item");
         };
-        let layout = menu::layout(&n, id, depth, self.0.base.get());
+        let layout = menu::layout(&n, id, depth, self.0.base.get(), tint);
         V::Tuple(vec![V::U(self.0.revision.get()), layout])
       }
 
@@ -435,7 +470,7 @@ impl Tray {
         let n = nodes(&menu);
         let found = ints(args.child(0)).into_iter().filter_map(|id| {
           let node = &n[self.index(id, n.len())?];
-          Some(V::Tuple(vec![V::I(id), menu::props(node)]))
+          Some(V::Tuple(vec![V::I(id), menu::props(node, tint)]))
         });
         V::Tuple(vec![V::Array("(ia{sv})", found.collect())])
       }
@@ -444,7 +479,7 @@ impl Tray {
         let (id, name) = (args.child(0).i32(), args.child(1).str());
         let menu = self.0.menu.borrow();
         let n = nodes(&menu);
-        let props = self.index(id, n.len()).map(|i| menu::props(&n[i]));
+        let props = self.index(id, n.len()).map(|i| menu::props(&n[i], tint));
         let value = match props {
           Some(V::Array(_, entries)) => entries.into_iter().find_map(|e| match e {
             V::Entry(k, v) if *k == V::S(name.clone()) => Some(*v),
@@ -548,11 +583,25 @@ fn trays() -> Vec<Rc<Inner>> {
   })
 }
 
-/// Paints the icon of each tray again: the appearance changed, and so their pixmaps' tint.
+/// The colour of the menu items' icons: the panels' menus (GNOME Shell's, Plasma's) follow the
+/// appearance, light text on a dark one.
+fn icon_tint() -> [u8; 3] {
+  if settings::system().scheme.is_dark() { [255; 3] } else { [0; 3] }
+}
+
+/// Paints the icon of each tray again, and its menu's: the appearance changed, and so their
+/// tint. The menu, the same, goes as a new revision, which a host fetches with its icons anew.
 pub fn repaint() {
   for t in trays().into_iter().map(Tray) {
     let icon = t.0.icon.borrow().clone();
     t.set_icon(icon);
+    let icons =
+      nodes(&t.0.menu.borrow()).iter().any(|n| n.item.is_some_and(|i| i.image().is_some()));
+    if icons {
+      let rev = t.0.revision.get() + 1;
+      t.0.revision.set(rev);
+      t.emit(MENU_PATH, MENU, "LayoutUpdated", V::Tuple(vec![V::U(rev), V::I(0)]));
+    }
   }
 }
 

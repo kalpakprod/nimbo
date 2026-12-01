@@ -1,21 +1,22 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
-//! Files on Linux: the open and save panels a window asks for ([crate::FileDialog]) through
-//! the XDG desktop portal's `org.freedesktop.portal.FileChooser`
+//! Files on Linux: the open (files or folders) and save panels a window asks for
+//! ([crate::FileDialog]) through the XDG desktop portal's `org.freedesktop.portal.FileChooser`
 //! (<https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html>,
 //! as of 2026-10), and files dragged onto a window, GTK 3's drag destination on its area.
 //!
 //! A panel is a portal request: its `Response` signal, subscribed before the call, brings the
-//! picked file's URI to the window as [Event::FileDialog]; without a portal the answer is `None`
-//! at once. A drag's files come from GTK only on request (`text/uri-list`): asked on its first
+//! URIs picked to the window as [Event::FileDialog]; without a portal the answer is none at
+//! once. A drag's files come from GTK only on request (`text/uri-list`): asked on its first
 //! motion, they come with each [Event::DragOver] after it and with the [Event::Drop].
 
 use std::cell::{Cell, RefCell};
-use std::ffi::{OsString, c_int, c_uint, c_ulong};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::ffi::{c_int, c_uint, c_ulong};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 
+use super::super::file_path;
 use super::dbus::{self, Gv, V};
 use super::{FALSE, Fp, P, S, TRUE, connect_id, display, gtk, lib, point, with_data};
 use crate::file_dialog::FileDialogKind;
@@ -92,12 +93,21 @@ pub fn show(id: u64, window: P, d: &FileDialog) -> Result<(), String> {
   })
 }
 
-/// The portal's options for `d`: the request's token, modal, its types as one filter of
-/// `*.ext` globs in any case (GTK's are case-sensitive: `*.[tT][xX][tT]`), the folder it starts
-/// in and a save panel's name.
+/// The portal's options for `d`: the request's token, modal, whether it picks folders (the
+/// portal's version 3) and several, its types as one filter of `*.ext` globs in any case (GTK's
+/// are case-sensitive: `*.[tT][xX][tT]`), the folder it starts in and a save panel's name.
 fn options(d: &FileDialog, token: &str) -> V {
   let mut o = vec![("handle_token", V::s(token)), ("modal", V::B(true))];
-  if !d.types.is_empty() {
+  let folder = d.kind == FileDialogKind::Folder;
+  if folder {
+    o.push(("directory", V::B(true)));
+  }
+
+  if d.is_multiple() {
+    o.push(("multiple", V::B(true)));
+  }
+
+  if !d.types.is_empty() && !folder {
     let name = d.types.iter().map(|t| format!("*.{t}")).collect::<Vec<_>>().join(", ");
     let class = |c: char| format!("[{}{}]", c.to_lowercase(), c.to_uppercase());
     let glob = |t: &String| format!("*.{}", t.chars().map(class).collect::<String>());
@@ -128,16 +138,16 @@ fn parent(window: P) -> String {
   }
 }
 
-/// A request's `Response(u code, a{sv} results)`: for a panel of ours, the first of `uris` on
-/// success (code 0) to its window.
+/// A request's `Response(u code, a{sv} results)`: for a panel of ours, the files of its `uris`
+/// on success (code 0) to its window.
 unsafe extern "C" fn on_response(_: P, _: S, path: S, _: S, _: S, args: P, _: P) {
   let path = dbus::text(path);
   let id = OPEN.with_borrow_mut(|o| Some(o.remove(o.iter().position(|r| r.1 == path)?).0));
   let Some(id) = id else { return };
   let args = Gv::borrowed(args);
   let uris = (args.child(0).u32() == 0).then(|| args.child(1).get("uris")).flatten();
-  let path = uris.filter(|u| u.len() > 0).and_then(|u| file(&u.child(0).str()));
-  with_data(id as usize as P, false, |w| w.send(Event::FileDialog(path)));
+  let paths = uris.map(|u| (0..u.len()).filter_map(|i| file_path(&u.child(i).str())).collect());
+  with_data(id as usize as P, false, |w| w.send(Event::FileDialog(paths.unwrap_or_default())));
 }
 
 // MARK: Drops
@@ -238,27 +248,7 @@ unsafe extern "C" fn on_data(_: P, ctx: P, _: i32, _: i32, sel: P, _: u32, t: u3
 /// The files of a `text/uri-list` (RFC 2483: a URI a line, `#` comments): its `file://` URIs.
 fn uri_list(bytes: &[u8]) -> Vec<PathBuf> {
   let text = String::from_utf8_lossy(bytes);
-  text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(file).collect()
-}
-
-/// The path of a local `file://` URI (no host, or `localhost`), percent-decoded; `None` for
-/// another scheme or host: a file on another machine is not the local one at its path.
-fn file(uri: &str) -> Option<PathBuf> {
-  let rest = uri.strip_prefix("file://localhost").or(uri.strip_prefix("file://"))?;
-  let b = rest.starts_with('/').then_some(rest.as_bytes())?;
-  let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-  while let Some(&c) = b.get(i) {
-    let hex = |j: usize| b.get(i + j).and_then(|&h| (h as char).to_digit(16));
-    let (byte, n) = match (c, hex(1), hex(2)) {
-      (b'%', Some(h), Some(l)) => ((h * 16 + l) as u8, 3),
-      _ => (c, 1),
-    };
-
-    out.push(byte);
-    i += n;
-  }
-
-  Some(PathBuf::from(OsString::from_vec(out)))
+  text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(file_path).collect()
 }
 
 #[cfg(test)]
@@ -266,13 +256,7 @@ mod tests {
   use super::*;
 
   #[test]
-  fn file_uris_decode_to_paths() {
-    let p = |s: &str| Some(PathBuf::from(s));
-    assert_eq!(file("file:///home/me/My%20Notes.txt"), p("/home/me/My Notes.txt"));
-    assert_eq!(file("file://localhost/tmp/%D1%84%25x%2"), p("/tmp/ф%x%2"));
-    assert_eq!(file("https://example.com/a"), None);
-    assert_eq!(file("file://host"), None);
-    assert_eq!(file("file://other/home/me/a.txt"), None);
+  fn uri_lists_give_their_files() {
     let list = b"# from Files\r\nfile:///a/b.tar\r\nhttps://x.org/\r\n\r\nfile:///c%23d\r\n";
     assert_eq!(uri_list(list), vec![PathBuf::from("/a/b.tar"), PathBuf::from("/c#d")]);
   }
@@ -296,5 +280,17 @@ mod tests {
     assert_eq!(o, want);
     let open = options(&FileDialog::open("Import").name("x"), "t2");
     assert_eq!(open, V::dict(vec![("handle_token", V::s("t2")), ("modal", V::B(true))]));
+  }
+
+  #[test]
+  fn portal_options_for_folders_and_several() {
+    let base = |t: &str| vec![("handle_token", V::s(t)), ("modal", V::B(true))];
+    let folders = options(&FileDialog::folder("Add").types(&["txt"]).multiple(true), "t3");
+    let want = [base("t3"), vec![("directory", V::B(true)), ("multiple", V::B(true))]].concat();
+    assert_eq!(folders, V::dict(want));
+    let files = options(&FileDialog::open("Import").multiple(true), "t4");
+    assert_eq!(files, V::dict([base("t4"), vec![("multiple", V::B(true))]].concat()));
+    let save = options(&FileDialog::save("Export").multiple(true), "t5");
+    assert_eq!(save, V::dict(base("t5")), "a save panel saves one");
   }
 }

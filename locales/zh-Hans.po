@@ -4,7 +4,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: nimbo\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-11-24 00:27+0200\n"
+"POT-Creation-Date: 2026-11-29 01:29+0200\n"
 "PO-Revision-Date: 2026-11-18 06:00+0200\n"
 "Last-Translator: \n"
 "Language-Team: none\n"
@@ -14,10 +14,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-msgid "Settings…"
-msgstr "设置…"
-
-#. Translators: the menu bar's menus, as macOS names them.
+#. Translators: the menu bar's menus.
 msgid "File"
 msgstr "文件"
 
@@ -32,6 +29,12 @@ msgstr "窗口"
 
 msgid "Help"
 msgstr "帮助"
+
+msgid "Preferences"
+msgstr "首选项"
+
+msgid "Settings…"
+msgstr "设置…"
 
 #, rust-format
 msgid "About {name}"
@@ -53,6 +56,14 @@ msgstr "全部显示"
 #, rust-format
 msgid "Quit {name}"
 msgstr "退出 {name}"
+
+#. Translators: File's last item on Windows, which ends the app.
+msgid "Exit"
+msgstr "退出"
+
+#. Translators: File's last item on Linux, which ends the app, as GNOME apps name it.
+msgid "Quit"
+msgstr "退出"
 
 msgid "Close Window"
 msgstr "关闭窗口"
@@ -86,6 +97,121 @@ msgstr "缩放"
 
 msgid "Bring All to Front"
 msgstr "前置全部窗口"
+
+#, rust-format
+msgid "{n} new notification"
+msgid_plural "{n} new notifications"
+msgstr[0] "{n} 条新通知"
+
+#. Translators: a moment said from now, as macOS's RelativeDateTimeFormatter says it.
+msgid "now"
+msgstr "现在"
+
+msgid "yesterday"
+msgstr "昨天"
+
+msgid "tomorrow"
+msgstr "明天"
+
+msgid "last week"
+msgstr "上周"
+
+msgid "next week"
+msgstr "下周"
+
+msgid "last month"
+msgstr "上个月"
+
+msgid "next month"
+msgstr "下个月"
+
+msgid "last year"
+msgstr "去年"
+
+msgid "next year"
+msgstr "明年"
+
+#, rust-format
+msgid "{n} second ago"
+msgid_plural "{n} seconds ago"
+msgstr[0] "{n}秒钟前"
+
+#, rust-format
+msgid "in {n} second"
+msgid_plural "in {n} seconds"
+msgstr[0] "{n}秒钟后"
+
+#, rust-format
+msgid "{n} minute ago"
+msgid_plural "{n} minutes ago"
+msgstr[0] "{n}分钟前"
+
+#, rust-format
+msgid "in {n} minute"
+msgid_plural "in {n} minutes"
+msgstr[0] "{n}分钟后"
+
+#, rust-format
+msgid "{n} hour ago"
+msgid_plural "{n} hours ago"
+msgstr[0] "{n}小时前"
+
+#, rust-format
+msgid "in {n} hour"
+msgid_plural "in {n} hours"
+msgstr[0] "{n}小时后"
+
+#, rust-format
+msgid "{n} day ago"
+msgid_plural "{n} days ago"
+msgstr[0] "{n}天前"
+
+#, rust-format
+msgid "in {n} day"
+msgid_plural "in {n} days"
+msgstr[0] "{n}天后"
+
+#, rust-format
+msgid "{n} week ago"
+msgid_plural "{n} weeks ago"
+msgstr[0] "{n}周前"
+
+#, rust-format
+msgid "in {n} week"
+msgid_plural "in {n} weeks"
+msgstr[0] "{n}周后"
+
+#, rust-format
+msgid "{n} month ago"
+msgid_plural "{n} months ago"
+msgstr[0] "{n}个月前"
+
+#, rust-format
+msgid "in {n} month"
+msgid_plural "in {n} months"
+msgstr[0] "{n}个月后"
+
+#, rust-format
+msgid "{n} year ago"
+msgid_plural "{n} years ago"
+msgstr[0] "{n}年前"
+
+#, rust-format
+msgid "in {n} year"
+msgid_plural "in {n} years"
+msgstr[0] "{n}年后"
+
+msgid "Emoji & Symbols"
+msgstr "表情与符号"
+
+msgid "No Guesses Found"
+msgstr "未找到猜测的内容"
+
+msgid "Ignore Spelling"
+msgstr "忽略拼写"
+
+msgid "Learn Spelling"
+msgstr "学习拼写"
 
 msgid "OK"
 msgstr "好"

@@ -1,15 +1,14 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
 //! A drawn menu's behaviour: its open state, placement in the window, keys and type-select
-//! ([Ui::menu_popup]), and its items' ([Ui::menu_item_behavior]); the menus over them, the items'
-//! looks and the context menus are [crate::ui::containers::menu]'s. Keys come as the platform's
-//! commands and text: Up and Down, Enter or Space, Escape, letters typed ([TypeSelect]).
+//! ([Ui::menu_popup]), and its items' ([Ui::menu_item_behavior]); the menus over them and the
+//! context menus are [super::menu_style]'s, drawn by a [super::MenuStyle]. Keys come as the
+//! platform's commands and text: Up and Down, Enter or Space, Escape, letters typed ([TypeSelect]).
 
 use std::time::Duration;
 
-use keyboard_types::NamedKey;
-
 use super::scroll::{Bars, MIN_THUMB};
+use crate::NamedKey;
 use crate::keys::{Command, Key, Move};
 use crate::scene::{Point, Rect};
 use crate::ui::{Behavior, Enabled, Float, Id, Role, State, Style, Ui, UnitPoint, grow, pct};
@@ -20,10 +19,10 @@ const MENU_Z: i32 = 1000;
 const EDGE: f32 = 6.0;
 /// How long letters typed one after another keep adding to a type-select prefix, as in
 /// AppKit's menus.
-pub const TYPE_SELECT: Duration = Duration::from_millis(1000);
+const TYPE_SELECT: Duration = Duration::from_millis(1000);
 
 /// Type-to-select in a list of labelled items (a menu, a pop-up button): letters typed within
-/// [TYPE_SELECT] of each other make a prefix, and the first item starting with it is chosen.
+/// a second of each other make a prefix, and the first item starting with it is chosen.
 #[derive(Default)]
 pub struct TypeSelect {
   prefix: String,
@@ -31,7 +30,7 @@ pub struct TypeSelect {
 }
 
 impl TypeSelect {
-  /// Adds `c`, typed at `now`; a pause longer than [TYPE_SELECT] starts a new prefix.
+  /// Adds `c`, typed at `now`; a pause longer than a second starts a new prefix.
   pub fn push(&mut self, c: char, now: Duration) -> &mut Self {
     if self.at.is_none_or(|t| now.saturating_sub(t) > TYPE_SELECT) {
       self.prefix.clear();
@@ -98,6 +97,7 @@ struct Open {
 
 /// Where a menu opens ([Ui::menu_popup]).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum MenuPlacement {
   /// Under its trigger, or above it where it doesn't fit.
   Below,
@@ -174,6 +174,7 @@ impl Ui<'_> {
         true => close = true,
         false => {
           let prev = self.focus_id();
+          self.st.lent.extend(prev.map(|p| (p, menu)));
           st = Open { cur: start, prev, reveal: true, start, point, ..Open::default() };
           self.set_menu_open(id, true);
           open = true;
@@ -190,8 +191,8 @@ impl Ui<'_> {
     // The window losing the focus closes it too, as AppKit's menus close with the app's.
     close |= !self.window_focused();
     if !open || close {
-      if open && self.focus_id().is_none_or(|f| f == menu) {
-        self.focus(st.prev);
+      if open {
+        self.give_focus_back(id, st.prev);
       }
 
       self.set_menu_open(id, false);
@@ -212,7 +213,7 @@ impl Ui<'_> {
       let item = st.cur.and_then(|i| st.items.get(i)).and_then(|&(i, _)| self.rect(i));
       if let Some(r) = item {
         let y = r.y - sc.viewport.y + sc.offset.y;
-        self.reveal(list, Rect::new(0.0, y, r.w, r.h));
+        self.reveal(list, Rect::new(0.0, y, r.w, r.h), None);
       }
 
       st.reveal = false;
@@ -266,9 +267,7 @@ impl Ui<'_> {
     let clicked = self.st.input.click.is_some_and(|c| c.id == away || on_item(c.id));
     (st.items, st.labels) = (cx.items, cx.labels);
     if clicked || cx.ran {
-      if self.focus_id().is_none_or(|f| f == menu) {
-        self.focus(st.prev);
-      }
+      self.give_focus_back(id, st.prev);
 
       (st, open) = (Open::default(), false);
     }
@@ -276,6 +275,29 @@ impl Ui<'_> {
     self.set_menu_open(id, open);
     *self.state::<Open>(id) = st;
     open
+  }
+
+  /// Closes the menu of `id` a style left open, the focus back where it was before it opened:
+  /// another style builds the control now.
+  pub(crate) fn dismiss_menu(&mut self, id: Id) {
+    if !self.menu_open(id) {
+      return;
+    }
+
+    let st = std::mem::take(self.state::<Open>(id));
+    self.give_focus_back(id, st.prev);
+    self.set_menu_open(id, false);
+  }
+
+  /// The focus back from `id`'s menu (or a menu in it) where it was before it opened, unless it
+  /// moved on meanwhile; lent no more.
+  fn give_focus_back(&mut self, id: Id, prev: Option<Id>) {
+    let menu = id.key("menu");
+    if self.focus_id().is_none_or(|f| f == menu || self.st.last.within(f, menu)) {
+      self.focus(prev);
+    }
+
+    self.st.lent.retain(|&(_, m)| m != menu);
   }
 
   /// An open menu's keys and pointer: the pointer moving onto an item highlights it, Up and
@@ -429,13 +451,12 @@ impl Ui<'_> {
 
 #[cfg(test)]
 mod tests {
-  use keyboard_types::{Modifiers, NamedKey};
-
   use super::*;
   use crate::app::App;
-  use crate::harness::{Harness, mac_titlebar};
+  use crate::harness::mac_titlebar;
   use crate::scene::Size;
   use crate::ui::px;
+  use crate::{Harness, Modifiers, NamedKey};
 
   /// A menu of 30 items, taller than its window, opened by a button the app can disable; the
   /// item run last and what [Ui::menu_popup] returned last.
@@ -478,11 +499,11 @@ mod tests {
     let track = h.rect(list.key(("track", 1usize))).expect("a scrollbar");
     h.click(track.x + track.w / 2.0, track.y + track.h - 4.0);
     h.frame();
-    assert!(h.rect(menu).is_some() && h.rt.ui.scroll(list).unwrap().offset.y > 0.0);
+    assert!(h.rect(menu).is_some() && h.scroll(list).unwrap().offset.y > 0.0);
 
     // Tab leaves focus in it.
     h.key(NamedKey::Tab, Modifiers::empty());
-    assert_eq!(h.focused(), Some(menu));
+    assert_eq!(h.focus_id(), Some(menu));
 
     // The pointer on an item, Down past it, then the pointer moving within it: it takes the
     // highlight back, and Enter runs it.
@@ -541,7 +562,7 @@ mod tests {
     let lights = bar.buttons.unwrap();
     for place in [MenuPlacement::Below, MenuPlacement::Over { start: Some(0) }] {
       let mut h = Harness::new(Low(place), Size::new(300.0, 240.0), 1.0);
-      h.rt.set_titlebar(Some(bar));
+      h.rt.set_titlebar(Some(bar.clone()));
       h.frame();
       h.click_id(Id::of("open"));
       for _ in 0..3 {

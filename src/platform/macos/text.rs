@@ -22,7 +22,7 @@ use objc2_core_text::{
   CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, CTRun, kCTFontAttributeName,
 };
 
-use crate::text::edit::Utf16Bytes;
+use crate::platform::Utf16Bytes;
 use crate::text::{Design, Font, Glyph, GlyphBox, Ink, Line, Metrics, Raster, Weight};
 
 /// A CTFont at its point size.
@@ -35,7 +35,8 @@ impl PartialEq for Face {
   }
 }
 
-/// The system font (SF Pro, or SF Mono for [Design::Monospaced]) at its size and weight.
+/// The system font (SF Pro, or SF Mono for [Design::Monospaced]) at its size and weight, its
+/// italic face when asked (upright if CoreText finds none).
 pub fn face(font: Font) -> Face {
   let weight = unsafe {
     match font.weight {
@@ -50,7 +51,13 @@ pub fn face(font: Font) -> Face {
     Design::Default => NSFont::systemFontOfSize_weight(font.size as f64, weight),
   };
 
-  Face(ns_font(ns))
+  let upright = ns_font(ns);
+  let italic = CTFontSymbolicTraits::TraitItalic;
+  let size = font.size as f64;
+  let slanted = font
+    .italic
+    .then(|| unsafe { upright.copy_with_symbolic_traits(size, std::ptr::null(), italic, italic) });
+  Face(slanted.flatten().unwrap_or(upright))
 }
 
 pub fn metrics(face: &Face) -> Metrics {
@@ -118,7 +125,7 @@ pub fn shape(face: &Face, s: &str, mut index: impl FnMut(Face) -> u16) -> Line {
     clusters.extend(idx.iter().map(at));
   }
 
-  Line { glyphs, clusters, width, ink: Ink::default(), epoch: 0 }
+  Line { glyphs, clusters, width, ink: Ink::default() }
 }
 
 fn ns_font(font: Retained<NSFont>) -> CFRetained<CTFont> {

@@ -7,7 +7,7 @@
 //! composition drawn in the field as marked text, the candidate window under the caret), and
 //! cursors.
 
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Window, keyboard, with};
+use super::app::bar;
+use super::{Window, keyboard, post, settings, with};
 use crate::app::{Event, Ime, MouseButton, Phase, WHEEL_LINE};
 use crate::keys::{KeyEvent, Os, printable};
 use crate::scene::{Point, Rect};
@@ -69,17 +70,37 @@ impl Window {
     (0..w).contains(&x) && (0..h).contains(&y)
   }
 
-  /// Feeds an event to the runtime, then shows its cursor and turns the input method on or
-  /// off with the field's focus.
+  /// Feeds an event to the runtime, then shows its cursor, turns the input method on or off
+  /// with the field's focus and opens the emoji panel the app asked for.
   pub(super) fn send(&mut self, ev: Event) -> bool {
+    if matches!(ev, Event::KeyDown(_) | Event::Text(_) | Event::Ime(_)) {
+      self.rt.set_hide_pointer_while_typing(settings::mouse_vanish());
+    }
+
     let used = self.rt.event(ev);
     self.sync_cursor(false);
     self.sync_ime();
+    self.emoji_panel();
     used
   }
 
+  /// Opens the emoji panel the app asked for ([crate::app::Runtime::take_character_palette]),
+  /// after an event or a frame, while this window is in front (the keys go to the window in
+  /// front): the input method's windows go to the caret first, where the panel opens.
+  pub(super) fn emoji_panel(&mut self) {
+    if !self.rt.take_character_palette() || unsafe { GetForegroundWindow() } != self.hwnd {
+      return;
+    }
+
+    self.place_ime();
+    if let Err(e) = post::emoji_panel() {
+      eprintln!("nimbo: the emoji panel: {e}");
+    }
+  }
+
   /// Sets the runtime's cursor when it changed and the pointer is in the window, or when
-  /// `force`d (WM_SETCURSOR: the pointer is over the client area, maybe before its first move).
+  /// `force`d (WM_SETCURSOR: the pointer is over the client area, maybe before its first move):
+  /// none while it is hidden, with no `ShowCursor` count to balance.
   pub(super) fn sync_cursor(&mut self, force: bool) {
     let c = self.rt.cursor();
     let changed = c != std::mem::replace(&mut self.cursor, c);
@@ -93,9 +114,11 @@ impl Window {
         Cursor::Crosshair => IDC_CROSS,
         Cursor::Grabbing => IDC_SIZEALL,
         Cursor::NotAllowed => IDC_NO,
+        Cursor::Hidden => null(),
       };
 
-      unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
+      let cursor = if id.is_null() { null_mut() } else { unsafe { LoadCursorW(null_mut(), id) } };
+      unsafe { SetCursor(cursor) };
     }
   }
 
@@ -444,6 +467,11 @@ pub(super) fn key_message(msg: &MSG) -> bool {
         return true;
       }
 
+      // The menu bar's shortcuts, as macOS runs its key equivalents.
+      if wp as u16 != VK_PROCESSKEY && bar::key(msg.hwnd, &key(wp as u16, lp)) {
+        return true;
+      }
+
       unsafe { TranslateMessage(msg) };
       with(|w| w.unused_key(wp, lp));
       unsafe { DispatchMessageW(msg) };
@@ -498,9 +526,10 @@ pub(super) fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRE
     }
 
     WM_CHAR => _ = with(|w| w.char(wp as u16)),
-    // Alt with a key: no menu to open, no beep; Alt-Space still opens the window menu.
-    WM_SYSCHAR if wp != ' ' as usize => {}
-    WM_SYSCOMMAND if wp & 0xFFF0 == SC_KEYMENU as usize && lp == 0 => {}
+    // Alt with a key: no menu to open, no beep; Alt-Space still opens the window menu. With the
+    // menu bar, Alt, F10 and Alt with a title's letter open it.
+    WM_SYSCHAR if wp != ' ' as usize && !bar::shown(hwnd) => {}
+    WM_SYSCOMMAND if wp & 0xFFF0 == SC_KEYMENU as usize && lp == 0 && !bar::shown(hwnd) => {}
 
     WM_IME_SETCONTEXT => {
       // The composition shows in the field, not in the input method's window.

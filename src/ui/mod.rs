@@ -2,86 +2,67 @@
 
 //! The element tree an app builds each frame it redraws ([crate::App::view], which says how
 //! often that is and what a view may change), its flex layout
-//! ([layout]) and the paint pass that turns it into the frame's scene ([paint]).
+//! (`layout`) and the paint pass that turns it into the frame's scene (`paint`).
 //!
-//! ```ignore
-//! ui.row(Style::new().pad(8.0).gap(8.0).bg(PANEL), |ui| {
-//!   ui.text("Title", BOLD);
-//!   ui.spacer();
-//!   ui.id("save").row(BUTTON, |ui| ui.text("Save", LABEL));
-//! });
-//! ```
-//!
-//! Containers take their children in a closure, so the code nests like the tree. Every element
-//! gets an [Id]: its index among its siblings hashed with its parent's id, a key hashed the same
-//! way ([Ui::key], stable when lists change), or a frame-wide name ([Ui::id], found again with
-//! [Id::of]). The last frame's tree with every element's rect is kept for hit testing
-//! ([input]): named elements get hover, press and clicks, which the view reads by id. State the
-//! app should not hold (scroll offsets, animations) lives in a store keyed by id ([store]).
-//!
-//! ```ignore
-//! let plus = Id::of("plus");
-//! let fade = ui.animate(plus, if ui.hovered(plus) { 1.0 } else { 0.0 }, FADE);
-//! if ui.with_id(plus).row(BUTTON.bg(mix(RAISED, HOVER, fade)), |ui| ui.text("+", LABEL)).clicked {
-//!   self.count += 1;
-//! }
-//! ```
-//!
-//! Widgets ([widgets]: label, button, text field, check box, switch, slider and the
-//! like) and containers ([containers]: list, menu, picker, tabs, split; the scroll area they
-//! scroll in is a behaviour's, [Ui::scroll_area]) do this for an app in the look of the theme
-//! the app sets (`Ui::set_theme`):
-//! `if ui.id("plus").button("+").clicked { .. }`; so do a settings form ([form]) and a modal
-//! dialog ([dialog]).
-//! What they read of where they are built, the theme, their size, whether they are enabled, is
-//! the environment: values by type a container puts for what is built in it
-//! ([Ui::environment]: `ui.disabled(true).col(..)`), the window for all ([Ui::set_environment]).
-//!
-//! The rule for every widget: a headless behaviour ([behavior]: `ui.button_behavior(id)` and
-//! the like, hover, press, click, focus, keys and the value edited) plus drawing from the
-//! theme. An app that wants its own look keeps the behaviour and draws the element itself.
-//! Behaviours also record what their element is to assistive technology ([a11y]), so a look of
-//! the app's own reads as the theme's does.
+//! How an app uses it is in the crate's doc (`lib.rs`): ids, the store, widgets and their
+//! behaviours, the environment.
 
-pub mod a11y;
-pub mod behavior;
-pub mod containers;
-pub mod dialog;
+pub(crate) mod a11y;
+mod alerts;
+mod app_storage;
+mod attributed;
+pub(crate) mod behavior;
+pub(crate) mod containers;
+pub(crate) mod dialog;
+mod drag;
 mod environment;
-pub mod form;
-pub mod icon;
+pub(crate) mod form;
+pub(crate) mod icon;
 mod id;
 mod image;
-pub mod input;
+pub(crate) mod input;
 mod layout;
 mod lazy;
 mod menus;
 mod paint;
 mod query;
-pub mod store;
+pub(crate) mod store;
 mod style;
 mod textlayout;
-pub mod theme;
-pub mod widgets;
+pub(crate) mod theme;
+pub(crate) mod widgets;
 
 use std::any::Any;
-use std::fmt::{Display, Write};
 use std::hash::Hash;
 use std::num::NonZeroU8;
+use std::sync::Arc;
 use std::time::Duration;
 
-pub use a11y::{A11yNode, A11yTree, Action, LabeledPairRole, Props, Role, State, Value};
+pub use a11y::{Action, Role, State, Value};
+pub(crate) use attributed::Run;
+pub use attributed::{AttributedString, Attributes, IntoText, Selectable};
+pub(crate) use behavior::DrawnEditMenu;
 pub use behavior::{
-  Behavior, Content, DialogBehavior, EditMenu, Editing, FieldBehavior, FieldKind, FieldStyle,
-  ListBehavior, ListRows, MenuPlacement, ScrollBar, ScrollBehavior, ScrollerKnob, SectionHeader,
-  Selection, SplitBehavior, TextInput, TypeSelect,
+  Behavior, Button, ButtonConfiguration, ButtonStyle, Content, ContentMarginPlacement, DatePicker,
+  DatePickerBehavior, DatePickerConfiguration, DatePickerStyle, DateSegment, DialogBehavior,
+  DisclosureGroup, DisclosureGroupConfiguration, DisclosureGroupStyle, EditMenu, Editing,
+  FieldBehavior, FieldKind, FieldStyle, HelpConfiguration, HelpStyle, InlinePickerStyle, List,
+  ListBehavior, ListConfiguration, ListLayout, ListResponse, ListRowConfiguration, ListRows,
+  ListStyle, MenuItemConfiguration, MenuPlacement, MenuStyle, Picker, PickerConfiguration,
+  PickerStyle, PlainButtonStyle, PlainDatePickerStyle, PlainDisclosureGroupStyle, PlainHelpStyle,
+  PlainListStyle, PlainMenuStyle, PlainSliderStyle, PlainTextFieldStyle, PlainToggleStyle, Row,
+  ScrollBar, ScrollBehavior, ScrollerKnob, SectionHeader, Selection, Slider, SliderConfiguration,
+  SliderStyle, SplitBehavior, SplitConfiguration, SplitStyle, Tag, TextField,
+  TextFieldConfiguration, TextFieldStyle, ToggleConfiguration, ToggleStyle, TypeSelect,
 };
 pub use containers::{
-  List, ListResponse, ListStyle, Picker, Row, Split, Tabs, Tag, ToolbarItemPlacement,
+  AutomaticDisclosureGroupStyle, DefaultMenuStyle, InsetGroupedListStyle, InsetListStyle,
+  MenuPickerStyle, Split, Tabs, ThinSplitStyle, ToolbarItemPlacement,
 };
 pub use dialog::{Answer, Dialog};
+pub(crate) use drag::DragOut;
 pub use environment::{Enabled, EnvironmentValue};
-pub use form::{FormRow, FormStyle, Glass, Section, TabItem};
+pub use form::{FormRow, FormStyle, Glass, Section};
 pub use icon::{Icon, IconPaint};
 pub use id::Id;
 pub use image::ImageSource;
@@ -96,18 +77,24 @@ pub use style::{
   LinePattern, Shadow, Style, TextLines, TextStyle, TruncationMode, UnitPoint, grow, pct, px,
   rigid,
 };
-pub use textlayout::Edit;
+pub use textlayout::TextInput;
 pub(crate) use textlayout::TextLayout;
-pub use theme::{ButtonLook, ButtonStyle, ControlBorder, Sizes, SwitchSize, Theme, Tone};
-pub use widgets::{Button, ButtonRole, Slider};
+pub use theme::{ControlBorder, Sizes, SwitchSize, Theme, Tone};
+pub use widgets::{
+  BorderedButtonStyle, BorderedProminentButtonStyle, BorderlessButtonStyle, ButtonToggleStyle,
+  CheckboxToggleStyle, FieldDatePickerStyle, LinearSliderStyle, RoundedBorderTextFieldStyle,
+  SegmentedPickerStyle, StepperFieldDatePickerStyle, SwitchToggleStyle, TooltipHelpStyle,
+};
 
 use self::input::{Deliver, Input, ScrollState};
 use self::store::{Anim, Store};
 use crate::app::{Appearance, Clipboard, ColorScheme, Event, MouseButton, Waker};
 use crate::keys::{Binding, Os};
 use crate::scene::{Frame, ImageId, Images, Point, Rect, Size};
+use crate::spell::{Checker, Make};
 use crate::text::{Font, Metrics, TextSystem};
-use crate::{FileDialog, TitleBar, WindowToolbarStyle};
+use crate::transfer::Transfer;
+use crate::{Alert, FileDialog, TitleBar, WindowControl, WindowToolbarStyle, character_palette};
 
 /// Which way focus moves among the focusable elements ([Ui::focus_next]): Tab and Shift-Tab,
 /// as SwiftUI's `FocusDirection`.
@@ -124,6 +111,10 @@ const FLASH: Duration = Duration::from_millis(120);
 
 /// Paints a canvas element: gets the frame and the element's laid-out rect.
 pub(crate) type Canvas<'a> = Box<dyn FnOnce(&mut Frame, Rect) + 'a>;
+
+/// Ends the selection of an element in [UiState::selecting] once the focus left it; whether it
+/// did.
+pub(crate) type EndSelection = fn(&mut UiState, Id) -> bool;
 
 /// What a [Ui] keeps between frames: the tree being built and the last one laid out, pointer
 /// state, the per-id store and timers, so a steady frame allocates nothing.
@@ -148,6 +139,9 @@ pub(crate) struct UiState {
   pub(crate) clipboard: Box<dyn Clipboard>,
   /// Values the whole window shares, one per type ([Ui::set_environment]).
   env: Vec<Box<dyn Any>>,
+  /// The shell's defaults under the window's values, one per type
+  /// ([UiState::set_environment_default]).
+  env_defaults: Vec<Box<dyn Any>>,
   /// Values scoped to the elements being built ([Ui::environment]).
   scoped: environment::Scoped,
   /// The focus ring the view set this frame ([Ui::set_focus_ring]), over the default, which the
@@ -157,6 +151,9 @@ pub(crate) struct UiState {
   /// The focus and pointer the app set on controls whose behaviours have read them, by the id of
   /// the root each is for, until it is built ([Ui::take_control_modifiers]); cleared each frame.
   control_mods: Vec<(Id, Option<bool>, Option<Cursor>)>,
+  /// The ids of controls whose roots are yet to be built, inside what their styles build around
+  /// them ([Ui::control_body]): an element there never takes one by its place; cleared each frame.
+  roots: Vec<Id>,
   /// The OS's look ([Ui::appearance]).
   appearance: Appearance,
   /// What the last frame cost ([Ui::last_frame]).
@@ -168,13 +165,36 @@ pub(crate) struct UiState {
   asked: Option<Size>,
   /// The file panel asked for ([Ui::file_dialog]), until the platform takes it.
   pub(crate) file_dialog: Option<crate::FileDialog>,
+  /// The system alerts asked for ([Alert::show]), each by its id, until the platform takes them;
+  /// the ids of those up, until their answer comes, which a view that stops and starts building
+  /// one meanwhile doesn't ask again.
+  pub(crate) alerts: Vec<(Id, Alert<usize>)>,
+  pub(crate) alerts_up: Vec<Id>,
+  /// The drag out of the window a press began ([Ui::draggable]), until the platform takes it.
+  pub(crate) drag: Option<DragOut>,
+  /// The system's emoji picker was asked for ([Ui::character_palette]), until the platform
+  /// takes it.
+  pub(crate) palette: bool,
+  /// The spell checker text fields use ([Ui::spell_checking]): the OS's, made by `spell_os` (a
+  /// window's, handed in by the shell) at the first field that checks, or the one the harness
+  /// plays.
+  pub(crate) spell: Option<Arc<dyn Checker>>,
+  pub(crate) spell_os: Option<Make>,
   /// The platform shows context menus ([crate::Runtime::set_native_menus]); the one asked for
   /// ([Ui::native_menu]) until it takes it; the press that opened one last.
   pub(crate) native_menus: bool,
   pub(crate) context_menu: Option<(Id, Point, crate::Menu<usize>)>,
   pub(crate) menu_seq: u32,
+  /// The elements menus took the focus from ([Ui::menu]), each with the menu, while it shows: a
+  /// field keeps its selection meanwhile, for an item to cut.
+  pub(crate) lent: Vec<(Id, Id)>,
+  /// The elements that had the focus and select in it (a field, selectable text; one in a menu
+  /// over another), each with what ends its selection as a frame ends, the focus settled.
+  pub(crate) selecting: Vec<(Id, EndSelection)>,
   /// The title bar over the content ([Ui::titlebar]).
   pub(crate) titlebar: Option<TitleBar>,
+  /// The window as the OS told and what the app asked of it ([Ui::window]).
+  pub(crate) window: WindowControl,
   /// The view asked for a toolbar's title bar ([Ui::window_toolbar_style]): the platform gives
   /// the title bar a toolbar's height.
   pub(crate) toolbar: bool,
@@ -229,19 +249,30 @@ impl Default for UiState {
       waker: Waker::default(),
       clipboard: Box::default(),
       env: Vec::new(),
+      env_defaults: Vec::new(),
       scoped: environment::Scoped::default(),
       own_ring: None,
       ring: None,
       control_mods: Vec::new(),
+      roots: Vec::new(),
       appearance: Appearance::DARK,
       stats: FrameStats::default(),
       resize: None,
       asked: None,
       file_dialog: None,
+      alerts: Vec::new(),
+      alerts_up: Vec::new(),
+      drag: None,
+      palette: false,
+      spell: None,
+      spell_os: None,
       native_menus: false,
       context_menu: None,
       menu_seq: 0,
+      lent: Vec::new(),
+      selecting: Vec::new(),
       titlebar: None,
+      window: WindowControl::default(),
       toolbar: false,
       pictures: Vec::new(),
       grab: None,
@@ -360,8 +391,13 @@ impl UiState {
   }
 
   /// The pointer's shape: from the element a button is held on, else the innermost one under
-  /// the pointer, or the nearest ancestor that sets one; the arrow when none does.
+  /// the pointer, or the nearest ancestor that sets one; the arrow when none does; hidden until
+  /// the mouse moves ([Ui::hide_pointer_until_mouse_moves]), [Cursor::Hidden].
   pub fn cursor(&self) -> Cursor {
+    if self.input.hidden {
+      return Cursor::Hidden;
+    }
+
     let from = self.input.press.map(|p| p.id).or_else(|| self.input.hover.first().copied());
     let mut at = from.and_then(|id| self.last.find(id));
     while let Some(i) = at {
@@ -428,6 +464,7 @@ impl UiState {
 /// are known before building, from the last frame: query them first with [Ui::hovered] and
 /// [Ui::pressed] to pick the element's style. [Ui::click] has the details of a click.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Response {
   pub id: Id,
   pub hovered: bool,
@@ -468,6 +505,8 @@ pub struct Ui<'a> {
   next_autofocus: bool,
   /// The next element moves the window when pressed ([Ui::drags_window]).
   next_drag: bool,
+  /// What the next element carries dragged out of the window ([Ui::draggable]).
+  next_transfer: Option<Transfer>,
   /// The next element takes no pointer input of its own ([Ui::allows_hit_testing]).
   next_no_hit: bool,
   /// The next element's focus and pointer, over its style's ([Ui::focusable],
@@ -497,6 +536,8 @@ impl<'a> Ui<'a> {
     st.stack.clear();
     st.stack.push((0, 0));
     st.control_mods.clear();
+    st.roots.clear();
+
     st.animating = false;
     st.input.moves = false;
     (st.grab, st.ring_on, st.toolbar, st.own_ring) = (None, None, false, None);
@@ -514,6 +555,7 @@ impl<'a> Ui<'a> {
       helps: Vec::new(),
       next_autofocus: false,
       next_drag: false,
+      next_transfer: None,
       next_no_hit: false,
       next_focus: None,
       next_cursor: None,
@@ -528,7 +570,8 @@ impl<'a> Ui<'a> {
     }
   }
 
-  /// The OS's look, for an app drawing in colours of its own: light or dark and the accent.
+  /// The OS's look, for an app drawing in colours of its own: light or dark (the app's once it
+  /// chose one, [crate::Main::set_color_scheme]) and the accent.
   pub fn appearance(&self) -> Appearance {
     self.st.appearance
   }
@@ -578,7 +621,12 @@ impl<'a> Ui<'a> {
   /// ([crate::Config::unified]): its height, the window's title and where the window's buttons
   /// are; `None` for any other.
   pub fn titlebar(&self) -> Option<TitleBar> {
-    self.st.titlebar
+    self.st.titlebar.clone()
+  }
+
+  /// The window the view runs in ([WindowControl]): its state, and what the app asks of it.
+  pub fn window(&mut self) -> &mut WindowControl {
+    &mut self.st.window
   }
 
   /// How the title bar shows a toolbar this frame ([WindowToolbarStyle]), as SwiftUI's
@@ -633,8 +681,7 @@ impl<'a> Ui<'a> {
 
   /// The size of `s` in `style` wrapped at `width`, as the layout breaks and lays it out: its
   /// widest line, to fit a box to its wrapped text (a tooltip), as the layout sizes one by the
-  /// text's width before it wraps; and its lines' height, for items of known heights
-  /// ([Ui::virtual_col]) that are paragraphs. Zero in a [Ui] the runtime didn't build.
+  /// text's width before it wraps; and its lines' height. Zero in a [Ui] the runtime didn't build.
   pub fn measure_wrapped(&mut self, s: &str, style: TextStyle, width: f32) -> Size {
     let Some(text) = self.text.as_mut() else { return Size::default() };
     let mut m = Sys { text, images: &self.images, scale: 1.0 };
@@ -751,11 +798,14 @@ impl<'a> Ui<'a> {
   }
 
   /// The next element shows `tip` under the pointer resting on it, a tooltip as macOS places one
-  /// (its left edge at the pointer, 19 below it, after `Theme::tip_delay`, at once within
-  /// `Theme::tip_warm` of another), and reads it as its description to assistive technology, as
+  /// (its left edge at the pointer, 19 below it, after a rest of 200 ms, at once within a second
+  /// of another) in the window's help style, and reads it as its description to assistive
+  /// technology, as
   /// SwiftUI's `.help`: any element, a text (read where it stands), a widget, a container or a
-  /// canvas (read as a group, its children as ever). It takes the pointer, so a click on it is
-  /// its own, not its parent's. The tip is `id.key("tip")` of the element's id.
+  /// canvas (read as a group, its children as ever). It takes the hover for the tip alone: a
+  /// primary press on it is the interactive element's around it (a button whose label has a
+  /// tip), a secondary one opens its own context menu if it has one. The tip is `id.key("tip")`
+  /// of the element's id.
   pub fn help(&mut self, tip: &str) -> &mut Self {
     self.next_help = Some(tip.to_owned());
     self
@@ -772,7 +822,8 @@ impl<'a> Ui<'a> {
   /// the view. Taken: the shell shows those left after the view (nimbo's styled tooltip), so
   /// a view that takes them draws them all. Each tip is its element's description for assistive
   /// technology, set here, so it is read however it is drawn; one with no record gets one to
-  /// carry it: a text as itself, any other a group, whose children are read as ever.
+  /// carry it: in a control (a button's label), the control's, unless it has one; else a text
+  /// as itself, any other a group, whose children are read as ever.
   pub fn take_tooltips(&mut self) -> Vec<(Id, String)> {
     let mut out = Vec::with_capacity(self.helps.len());
     for (i, tip) in std::mem::take(&mut self.helps) {
@@ -781,6 +832,15 @@ impl<'a> Ui<'a> {
         Kind::Text { range, .. } => (n.id, Some(self.st.tree.str(range.0, range.1).to_owned())),
         _ => (n.id, None),
       };
+
+      // A node of its own in a control would take its hits from assistive technology.
+      if self.a11y_of(id).is_none()
+        && let Some(c) = self.a11y_control_around(i)
+      {
+        _ = c.description_or(&tip);
+        out.push((id, tip));
+        continue;
+      }
 
       match (self.a11y_of(id), text) {
         (Some(a), _) => _ = a.description(&tip),
@@ -796,7 +856,7 @@ impl<'a> Ui<'a> {
     out
   }
 
-  /// Disables the next widget ([widgets]) when `yes`: dimmed, not focusable, and its clicks
+  /// Disables the next widget when `yes`: dimmed, not focusable, and its clicks
   /// do nothing; on a container, every widget built in it, as SwiftUI's `.disabled`. Puts
   /// [Enabled] `false`, so it only disables: `ui.environment(Enabled(true))` enables a part.
   pub fn disabled(&mut self, yes: bool) -> &mut Self {
@@ -833,6 +893,15 @@ impl<'a> Ui<'a> {
     self
   }
 
+  /// Builds the body of the control `id` with `f` in a [Ui::group], its root anywhere in it:
+  /// what is built around the root never takes its id by its place.
+  pub(crate) fn control_body<R>(&mut self, id: Id, f: impl FnOnce(&mut Self) -> R) -> R {
+    self.st.roots.push(id);
+    let r = self.group(f);
+    self.st.roots.retain(|&k| k != id);
+    r
+  }
+
   /// The id the next element gets, taken for a widget to name its element with: the one set
   /// by [Ui::id] or [Ui::key], else its position among its siblings.
   pub fn take_id(&mut self) -> Id {
@@ -840,7 +909,7 @@ impl<'a> Ui<'a> {
       Some((id, _)) => id,
       None => {
         let &(parent, count) = self.st.stack.last().unwrap();
-        self.st.tree.nodes[parent as usize].id.nth(count as usize)
+        around(&self.st.roots, self.st.tree.nodes[parent as usize].id.nth(count as usize))
       }
     };
 
@@ -912,16 +981,18 @@ impl<'a> Ui<'a> {
   }
 
   /// Text, measured and wrapped by the layout. Takes anything `Display`, so
-  /// `format_args!("{n}")` formats straight into the frame's text buffer. Returns nothing, so it
-  /// fits `match` arms beside other statements; named text (`ui.id("x").text(..)`) still takes
-  /// the pointer: read it with [Ui::clicked] and the like.
-  pub fn text(&mut self, s: impl Display, style: TextStyle) {
-    let text = &mut self.st.tree.text;
-    let start = text.len() as u32;
-    let _ = write!(text, "{s}");
-    let range = (start, text.len() as u32);
+  /// `format_args!("{n}")` formats straight into the frame's text buffer, or an
+  /// [AttributedString] (`&code`), its runs styled over `style`. Returns nothing, so it fits
+  /// `match` arms beside other statements; named text (`ui.id("x").text(..)`) still takes the
+  /// pointer: read it with [Ui::clicked] and the like.
+  pub fn text(&mut self, s: impl IntoText, style: TextStyle) {
+    let tree = &mut self.st.tree;
+    let (start, runs) = (tree.text.len() as u32, tree.runs.len() as u32);
+    s.write(attributed::Sink { text: &mut tree.text, runs: &mut tree.runs });
+    let range = (start, tree.text.len() as u32);
     let kind = Kind::Text { range, style, lines: (0, 0), baseline: 0.0, line_h: 0.0 };
-    self.push(kind, Style::new(), Flow::Row);
+    let i = self.push(kind, Style::new(), Flow::Row).0;
+    self.st.tree.styled(i, runs);
   }
 
   /// A box whose `paint` draws into the frame within its laid-out rect (a plot). It draws in
@@ -1004,10 +1075,13 @@ impl<'a> Ui<'a> {
   fn node(&mut self, kind: Kind, mut style: Style, flow: Flow) -> (u32, Response) {
     let (parent, count) = self.st.stack.last_mut().unwrap();
     let tree = &mut self.st.tree;
-    let (id, named) = self
-      .next_id
-      .take()
-      .unwrap_or_else(|| (tree.nodes[*parent as usize].id.nth(*count as usize), false));
+    let place = tree.nodes[*parent as usize].id.nth(*count as usize);
+    let roots = &mut self.st.roots;
+    let (id, named) = self.next_id.take().unwrap_or_else(|| (around(roots, place), false));
+    if named && !roots.is_empty() {
+      roots.retain(|&r| r != id);
+    }
+
     *count += 1;
     let parent = *parent;
     // The modifiers over its style, before what they decide: focus, the pointer, hit testing; a
@@ -1047,14 +1121,19 @@ impl<'a> Ui<'a> {
     // Taken whatever the element is: the modifier is the next element's only. What needs the
     // pointer to work, a scroll container, a focusable element, a tip, takes it anyway.
     let off = std::mem::take(&mut self.next_no_hit);
-    let hit = style.hit || named || style.cursor != Cursor::Inherit;
-    let hit = (hit && !off) || scrolls || focus || help.is_some();
+    let transfer = self.next_transfer.take();
+    let hit = style.hit || named || style.cursor != Cursor::Inherit || transfer.is_some();
+    let own = (hit && !off) || scrolls || focus;
+    let hit = own || help.is_some();
     // Its style's `hit` turned off too: no hover as an interactive child's ancestor.
     style.hit = hit;
+
     let tree = &mut self.st.tree;
     let i = tree.nodes.len() as u32;
     self.helps.extend(help.map(|tip| (i, tip)));
     tree.drags.extend(drag.then_some(i));
+    tree.transfers.extend(transfer.map(|t| (id, t)));
+    tree.tips.extend((hit && !own).then_some(i));
 
     let float = self.next_float.take();
     if float.is_some() {
@@ -1093,8 +1172,8 @@ impl<'a> Ui<'a> {
   // MARK: State
 
   /// The `T` kept for `id` between frames, created with its default. It lives while `id` is
-  /// built or its state used each frame, or an ancestor is retained ([Ui::retain]); see
-  /// [store] for the rule.
+  /// built or its state used each frame, or an ancestor is retained ([Ui::retain]): a
+  /// hidden tab keeps its subtree's state.
   pub fn state<T: Default + 'static>(&mut self, id: Id) -> &mut T {
     let UiState { store, stack, tree, .. } = &mut self.st;
     store.get(id, stack.iter().map(|&(i, _)| tree.nodes[i as usize].id))
@@ -1128,10 +1207,19 @@ impl<'a> Ui<'a> {
 
   /// Shows the system's file panel over the window once this frame is built: from the person's
   /// click, never by itself. The answer comes as [crate::Event::FileDialog]. Asked while one is
-  /// open, it is answered `None` at once on macOS and Windows and replaces it on Linux, where a
+  /// open, it is answered with none at once on macOS and Windows and replaces it on Linux, where a
   /// portal that went away never answers.
   pub fn file_dialog(&mut self, dialog: FileDialog) {
     self.st.file_dialog = Some(dialog);
+  }
+
+  /// Shows the system's emoji picker for the focused text field once this frame is built, from
+  /// the person's click, never by itself: an emoji button beside the field, which leaves the
+  /// focus on it (a button takes focus by Tab only). Nothing where the OS has none
+  /// ([crate::character_palette::available]) or no editable field (a password takes no emoji)
+  /// has focus.
+  pub fn character_palette(&mut self) {
+    self.st.palette = character_palette::available().is_ok();
   }
 
   // MARK: Frame
@@ -1143,7 +1231,11 @@ impl<'a> Ui<'a> {
     let UiState { tree, store, kept, .. } = &mut self.st;
     for &i in &tree.scrolls {
       let n = &mut tree.nodes[i as usize];
-      n.scroll = store.peek::<ScrollState>(n.id).map_or([0.0; 2], |s| s.offset);
+      let s = store.peek::<ScrollState>(n.id);
+      n.scroll = s.map_or([0.0; 2], |s| s.offset);
+      if let Some(pin) = s.map(ScrollState::pin).filter(|p| p.iter().any(Option::is_some)) {
+        tree.pins.push((i, pin));
+      }
     }
 
     let fit_h = layout::layout(tree, self.size, scale, m, kept);
@@ -1156,7 +1248,8 @@ impl<'a> Ui<'a> {
         ((off + f64::from(pend)).clamp(0.0, max[ax]) - off) as f32
       };
       let (x, y) = (to(0, s.pending.x), to(1, s.pending.y));
-      (s.offset, s.pending) = (n.scroll, Point::new(x, y));
+      s.pending = Point::new(x, y);
+      s.laid_out(n.scroll, max, tree.pin(i));
     }
 
     if let Some([w, lo, hi]) = self.fit {
@@ -1228,6 +1321,12 @@ impl<'a> Ui<'a> {
       self.st.input.focus = None;
     }
 
+    let last = &self.st.last;
+    self.st.lent.retain(|&(_, menu)| last.find(menu).is_some());
+    let mut selecting = std::mem::take(&mut self.st.selecting);
+    selecting.retain(|&(e, end)| !end(&mut self.st, e));
+    self.st.selecting = selecting;
+
     self.st
   }
 
@@ -1245,6 +1344,16 @@ impl<'a> Ui<'a> {
     self.st.input.ended = None;
     self.st
   }
+}
+
+/// The id of the place `place`: its own, or keyed when it is that of a control's root yet to be
+/// built (`roots`), which takes it by name.
+fn around(roots: &[Id], mut place: Id) -> Id {
+  while roots.contains(&place) {
+    place = place.key("around");
+  }
+
+  place
 }
 
 #[cfg(test)]

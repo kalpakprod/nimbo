@@ -19,11 +19,10 @@ use std::ptr::null;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use keyboard_types::Modifiers;
-
 use super::super::P;
 use super::post;
 use super::wl::{self, Arg, Client, Interface};
+use crate::Modifiers;
 use crate::keys::Shortcut;
 
 // glibc's (2.27+), <sys/mman.h>.

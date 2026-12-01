@@ -8,9 +8,8 @@ use std::fmt::{Display, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::bitmap::premultiply;
 pub use crate::geom::{Axis, Color, Point, Rect, Size, alpha, mix, rgb};
-use crate::text::{Font, Metrics, TextSystem};
+use crate::text::{Font, LONG, Line, Metrics, TextSystem};
 
 // MARK: Instances
 
@@ -164,6 +163,16 @@ impl Layer {
 }
 
 /// Instance counts of a frame.
+/// `rgba`'s straight pixels premultiplied, in place.
+pub(crate) fn premultiply(rgba: &mut [u8]) {
+  for p in rgba.as_chunks_mut::<4>().0 {
+    let a = p[3] as u32;
+    for c in &mut p[..3] {
+      *c = ((*c as u32 * a + 127) / 255) as u8;
+    }
+  }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
@@ -339,13 +348,10 @@ impl Images {
 /// What `App::paint` draws with: the frame's inputs, and its draw list, text and images
 /// behind the paint API.
 pub struct Frame<'a> {
-  pub size: Size,
-  /// Pixels per point.
-  pub scale: f32,
-  /// The pointer in points, `None` when it is outside the view.
-  pub mouse: Option<Point>,
-  /// Time from the runtime's clock: real in a window, virtual in the harness.
-  pub now: Duration,
+  pub(crate) size: Size,
+  pub(crate) scale: f32,
+  pub(crate) mouse: Option<Point>,
+  pub(crate) now: Duration,
   pub(crate) scene: &'a mut Scene,
   pub(crate) text: &'a mut TextSystem,
   pub(crate) images: &'a mut Images,
@@ -353,6 +359,26 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
+  /// The view's size in points.
+  pub fn size(&self) -> Size {
+    self.size
+  }
+
+  /// Pixels per point.
+  pub fn scale(&self) -> f32 {
+    self.scale
+  }
+
+  /// The pointer in points, `None` when it is outside the view.
+  pub fn mouse(&self) -> Option<Point> {
+    self.mouse
+  }
+
+  /// Time from the runtime's clock: real in a window, virtual in the harness.
+  pub fn now(&self) -> Duration {
+    self.now
+  }
+
   /// Asks for another frame after this one (a running animation).
   pub fn animate(&mut self) {
     self.animate = true;
@@ -430,14 +456,6 @@ impl Frame<'_> {
     self.images
   }
 
-  /// The shaping API for custom paint, such as a text widget of the app's own: shaped lines and
-  /// their glyphs ([TextSystem::layout]), caret positions ([TextSystem::carets]), measures and
-  /// metrics, in points; also whether a kept line is still current, whether a glyph draws in
-  /// colour, the scale and whether glyphs are smoothed.
-  pub fn text_system(&mut self) -> &mut TextSystem {
-    self.text
-  }
-
   /// Draws `s`, anything `Display` (formatted into a buffer the frame keeps), with its baseline
   /// at `y`, placed by `anchor`: 0 starts it at `x`, 0.5 centres it there, 1 ends it there
   /// (numbers right-aligned in a column, an axis label). Returns the advance width in points.
@@ -465,22 +483,49 @@ impl Frame<'_> {
   /// the clip are skipped before they take an atlas slot (a long line scrolled sideways), as is
   /// fully transparent text.
   pub fn text(&mut self, x: f32, y: f32, s: &str, font: Font, color: Color) -> f32 {
+    if s.len() <= LONG {
+      let line = self.text.layout(s, font);
+      self.glyphs(x, y, &line, |_| color);
+      return line.width;
+    }
+
+    // A long line by its pieces, those out of view skipped by their width.
+    let frame = Rect::new(0.0, 0.0, self.size.w, self.size.h);
+    let view = self.scene.clip().map_or(frame, |c| c.intersect(frame));
+    let mut w = 0.0;
+    for r in self.text.pieces(s).iter().cloned() {
+      let line = self.text.layout(&s[r], font);
+      let (a, b) = (x + w - line.ink.left, x + w + line.width + line.ink.right);
+      if b >= view.x - 1.0 && a <= view.x + view.w + 1.0 {
+        self.glyphs(x + w, y, &line, |_| color);
+      }
+
+      w += line.width;
+    }
+
+    w
+  }
+
+  /// Draws `line`, shaped by the text system, as [Frame::text] draws its text: each glyph in the
+  /// colour `color` gives for the offset in the text where its cluster starts (styled runs shaped
+  /// as one).
+  pub(crate) fn glyphs(&mut self, x: f32, y: f32, line: &Line, color: impl Fn(u32) -> Color) {
     let scale = self.scale;
-    let line = self.text.layout(s, font);
     let baseline = (y * scale).round();
     // The line's ink bounds, and a pixel more each way for the snapping below.
     let frame = Rect::new(0.0, 0.0, self.size.w, self.size.h);
     let view = self.scene.clip().map_or(frame, |c| c.intersect(frame));
     let (ink, pad) = (line.ink, 1.0 / scale);
-    // Fully transparent text draws nothing: no atlas slots either.
-    let empty = view.w <= 0.0 || view.h <= 0.0 || color[3] <= 0.0;
+    let empty = view.w <= 0.0 || view.h <= 0.0;
     if empty || y + ink.down + pad < view.y || y - ink.up - pad > view.y + view.h {
-      return line.width;
+      return;
     }
 
-    for g in &line.glyphs {
-      let pen = x + g.x;
-      if pen + ink.right + pad < view.x || pen - ink.left - pad > view.x + view.w {
+    for (g, &at) in line.glyphs.iter().zip(&line.clusters) {
+      let (pen, color) = (x + g.x, color(at));
+      // Fully transparent text draws nothing: no atlas slots either.
+      let out = pen + ink.right + pad < view.x || pen - ink.left - pad > view.x + view.w;
+      if out || color[3] <= 0.0 {
         continue;
       }
 
@@ -497,8 +542,6 @@ impl Frame<'_> {
         false => self.scene.glyph(Sprite { rect, uv: a.uv, color }),
       }
     }
-
-    line.width
   }
 }
 

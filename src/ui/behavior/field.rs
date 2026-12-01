@@ -13,10 +13,12 @@
 //! Escape. Keys come as commands ([crate::keys]), typed text and input method events ([Ime]);
 //! the mouse places the caret, drags a selection (scrolling at the edges), double-clicks a word,
 //! triple-clicks a line, and Shift-click extends. A secondary click (the right button) focuses it
-//! and asks for its edit menu ([FieldBehavior::menu], opened by `Ui::edit_menu`), whose choice
+//! and asks for its edit menu ([FieldBehavior::menu], opened by [Ui::edit_menu]), whose choice
 //! comes back as a command ([Ui::field_command]); the field keeps its focus look while the menu
-//! is open. The caret blinks on timers, so a window sleeps between blinks and stops when the
-//! field loses focus.
+//! is open. The focus moving away (a click elsewhere in the window, Tab) ends the selection at
+//! its head as the frame ends ([end_selection]); a menu holding it (its item may cut)
+//! and the window losing its focus keep it, the window's half as strong. The caret blinks on
+//! timers, so a window sleeps between blinks and stops when the field loses focus.
 //!
 //! An input method's composition is marked text at the caret, apart from the value: the app's
 //! text changes only when it is committed, and a value the app sets meanwhile waits until the
@@ -27,21 +29,21 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use super::spell::{EditAction, SpellChecking, Spelling};
 use crate::app::{Ime, MouseButton};
 use crate::keys::{Command, Delete, Move};
-use crate::menu::{Item, Menu};
+use crate::menu::{self, Item, Menu};
 use crate::scene::{Color, Point, Rect, alpha};
-use crate::t;
 use crate::text::edit::{
-  Editor, Lines, Mono, Sel, graphemes, para_range, range_from_utf16, range_to_utf16, snap,
-  to_utf16, utf16_len, word_range,
+  Editor, Lines, Mono, Sel, graphemes, para_range, range_from_utf16, snap, word_range,
 };
 use crate::ui::input::ScrollState;
-use crate::ui::textlayout::Hit;
+use crate::ui::textlayout::{Edit, Hit};
 use crate::ui::{
-  Align, Cursor, Edit, Focus, Id, Role, Style, TextLayout, TextLines, TextStyle, Tree, Ui, UiState,
-  grow,
+  Align, Cursor, EnvironmentValue, Focus, Id, NativeMenu, Role, Run, Selectable, Style, TextInput,
+  TextLayout, TextStyle, Tree, Ui, UiState, grow,
 };
+use crate::{character_palette, t};
 
 /// The caret shows this long after it moves, then hides as long, and so on.
 const BLINK: Duration = Duration::from_millis(500);
@@ -51,10 +53,13 @@ const AUTOSCROLL: Duration = Duration::from_millis(16);
 const AUTOSCROLL_X: f32 = 16.0;
 /// What a password shows for each character.
 const DOT: &str = "•";
+/// macOS's system red in light mode, the dots under a misspelled word.
+const MISSPELLING: Color = [1.0, 0.231, 0.188, 1.0];
 
 /// What a text field takes, as SwiftUI's `TextField`, `TextField(axis: .vertical)` and
 /// `SecureField`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FieldKind {
   /// One line, scrolling sideways; Enter submits.
   #[default]
@@ -63,6 +68,9 @@ pub enum FieldKind {
   MultiLine,
   /// One line of secret text, shown as dots: no input method, nothing copied.
   Secure,
+  /// One line to search by ([Ui::search_field]): a magnifier before it, a ⊗ after it while it has
+  /// text, which clears it, as Escape does.
+  Search,
 }
 
 /// What text in a field's behaviour does ([FieldBehavior::editing]): a field of a
@@ -100,6 +108,8 @@ pub(super) struct FieldState {
   synced: String,
   /// A value the app set while an input method composed, applied when the composition ends.
   held: Option<String>,
+  /// Selectable text's runs ([super::super::AttributedString]), ends from its start.
+  runs: Vec<Run>,
   /// Drag-selecting since a press: what the press selected (a word or a line for double and
   /// triple clicks), and its clicks.
   drag: Option<(Range<usize>, u32)>,
@@ -109,11 +119,16 @@ pub(super) struct FieldState {
   reveal: u32,
   /// Requests made so far.
   reveals: u32,
+  /// It has the focus (its edit menu's while open), the window's or not.
   focused: bool,
-  /// The edit menu as last opened (`Ui::edit_menu`).
+  /// Built since the last frame ended ([end_selection]).
+  built: bool,
+  /// The edit menu as last opened ([Ui::edit_menu]).
   pub menu: EditMenu,
   /// A command from the edit menu, run as the field is built next ([Ui::field_command]).
   queued: Option<Command>,
+  /// The misspelled words of a field that checks its spelling ([Ui::spell_checking]).
+  spell: Spelling,
 }
 
 impl FieldState {
@@ -137,6 +152,7 @@ impl FieldState {
 /// What a text field or selectable text got this frame, read before it is built; see the
 /// module's docs. [Ui::field_text] draws its text from it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct FieldBehavior {
   pub id: Id,
   /// The text element: `id.key("text")` in a field, `id` itself for selectable text.
@@ -160,12 +176,13 @@ pub struct FieldBehavior {
   pub menu: EditMenu,
   /// The selection, marked text, caret and reveal to draw, in offsets of the text shown;
   /// [Ui::field_text] fills in the colours.
-  pub edit: Edit,
+  pub(crate) edit: Edit,
 }
 
 /// A text field's or selectable text's edit menu as a secondary click (the right button) opened
-/// it: where, and what it can do then (`Ui::edit_menu` draws it).
+/// it: where, and what it can do then ([Ui::edit_menu] draws it).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct EditMenu {
   /// Where the click was, in the frame it came; `None` after.
   pub at: Option<Point>,
@@ -178,12 +195,15 @@ pub struct EditMenu {
   pub paste: bool,
   /// There is text.
   pub select_all: bool,
+  /// The OS has an emoji picker ([crate::character_palette]) and the field takes it (not a
+  /// password).
+  pub emoji: bool,
 }
 
 impl EditMenu {
   /// The menu: Cut, Copy, Paste (Copy alone in selectable text), a line, Select All, each
-  /// enabled when it can act, running its command; no shortcut labels, as AppKit's, Win32's
-  /// and GTK's text menus show none.
+  /// enabled when it can act, running its command; then Emoji & Symbols where a field takes it.
+  /// No shortcut labels, as AppKit's, Win32's and GTK's text menus show none.
   pub fn items(&self) -> Menu<Command> {
     let item = |cmd: Command, label: &str, on: bool| Item::button(cmd, label).enabled(on);
     let cut = item(Command::Cut, &t!("Cut"), self.cut);
@@ -191,11 +211,66 @@ impl EditMenu {
     let copy = item(Command::Copy, &t!("Copy"), self.copy);
     let mut items = if self.editable { vec![cut, copy, paste] } else { vec![copy] };
     items.extend([Item::Divider, item(Command::SelectAll, &t!("Select All"), self.select_all)]);
+    if self.emoji {
+      let emoji = item(Command::CharacterPalette, &t!("Emoji & Symbols"), true);
+      items.extend([Item::Divider, emoji]);
+    }
+
     Menu::new(items)
   }
 }
 
+/// Draws edit menu `id` asked for at a point where the platform shows none (the harness), and
+/// returns what was chosen in it: the styled layer's context menu, which the shell puts
+/// ([UiState::set_environment_default]); none without it.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawnEditMenu(pub(crate) DrawMenu);
+
+pub(crate) type DrawMenu =
+  fn(&mut Ui<'_>, Id, Option<Point>, Menu<EditAction>) -> Option<EditAction>;
+
+impl EnvironmentValue for DrawnEditMenu {
+  fn default_value(_: &Ui) -> Self {
+    Self(|_, _, _, _| None)
+  }
+}
+
 impl Ui<'_> {
+  /// The edit menu of a field or selectable text over its behaviour `b` ([FieldBehavior::menu]):
+  /// [EditMenu::items] as `b.id.key("edit")`'s context menu, the platform's ([Ui::native_menu])
+  /// or else drawn in the shell's look; the one chosen runs in the field ([Ui::field_command]).
+  /// On a misspelled word its guesses, Ignore and Learn Spelling come first ([Ui::spell_checking]).
+  pub fn edit_menu(&mut self, b: &FieldBehavior) {
+    let (id, m) = (b.id.key("edit"), b.menu);
+    let open = m.at.is_some() || self.menu_open(id);
+    let items = || {
+      let mut items = self.st.store.peek::<FieldState>(b.id).map(|s| s.spell.items());
+      let items = items.get_or_insert_default();
+      items.extend(menu::map(&m.items().items, &mut |c| EditAction::Command(*c)));
+      Menu::new(std::mem::take(items))
+    };
+    let items = if open { items() } else { Menu::default() };
+    let chosen = match self.native_menu(id, m.at, || items.clone()) {
+      NativeMenu::Answered(a) => a,
+      NativeMenu::Unanswered => None,
+      NativeMenu::Unavailable => {
+        // Disabled while open, a drawn one closes.
+        let off = b.disabled && self.menu_open(id);
+        let at = m.at.or(off.then(Point::default));
+        (self.environment_value::<DrawnEditMenu>().0)(self, id, at, items)
+      }
+    };
+
+    match chosen {
+      Some(EditAction::Command(cmd)) => self.field_command(b.id, cmd),
+      Some(a) => {
+        self.state::<FieldState>(b.id).spell.queue(a);
+        self.request_frame_in(Duration::ZERO);
+      }
+      None => {}
+    }
+  }
+
   /// Runs `cmd` in the text field or selectable text `id` as it is built next, as if its keys
   /// sent it (an edit menu's item); asks for that frame.
   pub fn field_command(&mut self, id: Id, cmd: Command) {
@@ -216,18 +291,23 @@ impl Ui<'_> {
     let role = match kind {
       FieldKind::Secure => Role::SecureTextField,
       FieldKind::MultiLine => Role::TextArea,
-      FieldKind::SingleLine => Role::TextField,
+      FieldKind::SingleLine | FieldKind::Search => Role::TextField,
     };
 
     let password = kind == FieldKind::Secure;
+    let spelling = self.environment_value::<SpellChecking>().0;
+    let spelling = !password && spelling.unwrap_or(kind == FieldKind::MultiLine);
 
     let disabled = self.begin(id, role).is_some();
     let mut st = std::mem::take(self.state::<FieldState>(id));
     (st.text_id, st.editing) = (id.key("text"), Editing::Field(kind));
+    // A field edits plain text: the runs a selectable text under its id had go.
+    st.runs.clear();
     st.ed.multiline = kind == FieldKind::MultiLine;
     self.revealed(&mut st);
     // A value from the app reveals the caret too.
     let (sel, set) = (st.ed.sel(), take_value(&mut st, text));
+    st.spell.answer(&mut st.ed);
     let (submitted, cancelled) = match disabled {
       true => (false, false),
       false => self.edit_input(id, &mut st),
@@ -258,7 +338,15 @@ impl Ui<'_> {
     }
 
     let changed = write_back(&mut st, text);
+    // Disabled, as a text view that isn't editable: no marks.
+    let checker = (spelling && !disabled).then(|| self.st.spell_checker()).flatten();
+    st.spell.update(checker, st.ed.text(), st.ed.sel().head, changed, &self.st.waker);
     let blurred = st.focused && !focused;
+    st.built = true;
+    if focused {
+      self.st.select_in(id);
+    }
+
     if changed || set || st.ed.sel() != sel || focused && !st.focused {
       st.blink = self.now;
       reveal(&mut st);
@@ -281,8 +369,18 @@ impl Ui<'_> {
 
   /// Text the user selects with the mouse and the keyboard (Shift-arrows) and copies: a double
   /// click selects a word, a triple click a line; Cmd-A and Cmd-C come from its bindings
-  /// ([crate::keys::SELECT_KEYS]). Build it under `id` with [Ui::field_text].
-  pub fn selectable_behavior(&mut self, id: Id, text: &str) -> FieldBehavior {
+  /// (`SELECT_KEYS`). A `&str` or an [AttributedString](super::super::AttributedString), drawn
+  /// in its runs. Build it under `id` with [Ui::field_text].
+  pub fn selectable_behavior<'s>(
+    &mut self,
+    id: Id,
+    text: impl Into<Selectable<'s>>,
+  ) -> FieldBehavior {
+    let (text, runs) = match text.into() {
+      Selectable::Plain(s) => (s, &[][..]),
+      Selectable::Styled(a) => (a.as_str(), a.runs()),
+    };
+
     let disabled = self.begin(id, Role::StaticText).is_some();
     let mut st = std::mem::take(self.state::<FieldState>(id));
     (st.text_id, st.editing, st.ed.multiline) = (id, Editing::Selectable, true);
@@ -290,6 +388,14 @@ impl Ui<'_> {
       st.ed.set_text(text);
       st.ed.select(Sel::caret(0));
       synced(&mut st, text);
+    }
+
+    // Kept while its text is the one shown: none when the editor changed it (`\r\n` to `\n`).
+    let shown = st.ed.text() == text;
+    let runs = if shown { runs } else { &[] };
+    if st.runs != runs {
+      st.runs.clear();
+      st.runs.extend(runs);
     }
 
     self.revealed(&mut st);
@@ -302,6 +408,11 @@ impl Ui<'_> {
     // The selection's head in view, as it moves (Shift-Down in a scrolled page).
     if st.ed.sel() != sel {
       reveal(&mut st);
+    }
+
+    (st.focused, st.built) = (self.focused(id) || self.menu_open(id.key("edit")), true);
+    if st.focused {
+      self.st.select_in(id);
     }
 
     let mut b = self.field_state(id, &mut st, disabled);
@@ -359,7 +470,7 @@ impl Ui<'_> {
     };
 
     let multiline = st.ed.multiline;
-    let (mut submitted, mut cancelled) = (false, false);
+    let (mut submitted, mut cancelled, mut typing) = (false, false, false);
     if let Some(c) = self.command(id).or(st.queued.take()) {
       let c = if st.secure() { by_lines(c) } else { c };
       let used = match c {
@@ -393,6 +504,10 @@ impl Ui<'_> {
 
           true
         }
+        Command::CharacterPalette if st.editable() && !st.secure() => {
+          self.st.palette = character_palette::available().is_ok();
+          true
+        }
         Command::Copy | Command::Cut if st.secure() => false,
         Command::Copy | Command::SelectAll | Command::Move(..) if !st.editable() => {
           st.ed.apply(c, lines, &mut *self.st.clipboard)
@@ -404,14 +519,19 @@ impl Ui<'_> {
       if !used {
         self.pass(id);
       }
+
+      let key = matches!(c, Command::Move(..) | Command::Delete(_) | Command::InsertNewline);
+      typing |= used && st.editable() && key;
     }
 
     if st.editable() {
       if let Some(t) = self.typed(id) {
         st.ed.insert(t);
+        typing = true;
       }
 
       if let Some(ime) = self.ime(id) {
+        typing |= *ime != Ime::Unmark;
         apply_ime(st, ime);
       }
     }
@@ -443,11 +563,25 @@ impl Ui<'_> {
     // A secondary click focuses it and asks for its edit menu there ([Ui::context_press]).
     if let Some(pos) = self.context_press(id) {
       self.focus(Some(id));
+      // On a misspelled word, the word, as AppKit selects it for its guesses.
+      let lay = TextLayout::of(&self.st.last, st.text_id).filter(|l| !st.secure() && shows(l, st));
+      let at = lay.map(|l| real(st, l.hit(pos, Hit::Over)));
+      if let Some(word) = at.and_then(|i| st.spell.open_menu(i)) {
+        st.ed.select(Sel::new(word.start, word.end));
+      }
+
       let (editable, copy) = (st.editable(), !st.ed.sel().is_empty() && !st.secure());
       let (paste, select_all) =
         (editable && self.st.clipboard.has_text(), !st.ed.text().is_empty());
-      st.menu =
-        EditMenu { at: Some(pos), editable, cut: copy && editable, copy, paste, select_all };
+      let emoji = editable && !st.secure() && character_palette::available().is_ok();
+      let cut = copy && editable;
+      st.menu = EditMenu { at: Some(pos), editable, cut, copy, paste, select_all, emoji };
+    }
+
+    // A key typing into it or moving its caret hides the pointer until the mouse moves, as
+    // AppKit's fields do (Windows' as its setting says); the menu bar's commands don't.
+    if typing {
+      self.st.hide_pointer(true);
     }
 
     (submitted, cancelled)
@@ -479,6 +613,45 @@ impl UiState {
   pub fn editor(&self, id: Id) -> Option<&Editor> {
     self.store.peek::<FieldState>(id).map(|s| &s.ed)
   }
+
+  /// `id` has the focus: its selection ends as the focus leaves it ([end_selection]).
+  fn select_in(&mut self, id: Id) {
+    if !self.selecting.iter().any(|s| s.0 == id) {
+      self.selecting.push((id, end_selection));
+    }
+  }
+}
+
+/// At the end of a frame, the focus settled: the selection of the field or selectable text `id`
+/// that had the focus ends at its head once the focus moved away (a click elsewhere, Tab, an
+/// element taking it as it shows), as AppKit's does when its field resigns; not while a menu
+/// built in the frame holds the focus it lent (an item there may cut it, a field there may
+/// have it); nor, while it shows, while its edit menu is open, nor before it was built without
+/// the focus (the app told it blurred) and a command queued for it then ([Ui::field_command])
+/// ran, a frame later. Whether it ended; the next frame shows it.
+fn end_selection(st: &mut UiState, id: Id) -> bool {
+  // Built in the frame, its edit menu keeps it, and it is built again first; not (hidden, its
+  // state kept, or another element in its place), it ends now.
+  let Some(f) = st.store.peek_mut::<FieldState>(id) else { return true };
+  let (built, waits) = (std::mem::take(&mut f.built), f.focused || f.queued.is_some());
+  let lent = st.lent.iter().any(|&(e, _)| e == id);
+  if st.input.focus == Some(id) || lent || built && st.menu_open(id.key("edit")) {
+    return false;
+  }
+
+  if built && waits {
+    st.animating = true;
+    return false;
+  }
+
+  let Some(f) = st.store.peek_mut::<FieldState>(id) else { return true };
+  let sel = f.ed.sel();
+  if !sel.is_empty() {
+    f.ed.select(Sel::caret(sel.head));
+    st.animating = true;
+  }
+
+  true
 }
 
 /// Asks the next layout to show the caret, as a new request.
@@ -736,34 +909,43 @@ fn drag_to(st: &mut FieldState, lay: &TextLayout, p: Point) {
 // MARK: Look
 
 impl Ui<'_> {
-  /// The text element of a field or selectable text, as its behaviour `b` has it: the text (a
-  /// dot per character for a password), or the hint while it is empty, with the selection in
-  /// `style.selection` (half as strong without focus in selectable text, none in a field), the
-  /// caret and the marked text's underline. `node` styles the element itself.
-  pub fn field_text(&mut self, b: &FieldBehavior, style: &FieldStyle, node: Style) {
+  /// The text element of a field or selectable text, as its behaviour `b` has it, `node` its
+  /// style: the text (a dot per character for a password), or `prompt` while it is empty, with
+  /// the selection (half as strong in a window that isn't key and in unfocused selectable text,
+  /// none in an unfocused field), the caret and the marked text's underline.
+  pub fn field_text(&mut self, b: &FieldBehavior, prompt: &str, style: &FieldStyle, node: Style) {
     let st = std::mem::take(self.st.store.raw::<FieldState>(b.id));
     let mut e = b.edit;
     e.caret_color = style.caret;
-    e.sel_color = match (b.focused, st.editable()) {
+    e.sel_color = match (b.focused, st.focused || !st.editable()) {
       _ if b.disabled => [0.0; 4],
       (true, _) => style.selection,
-      (false, false) => alpha(style.selection, style.selection[3] * 0.5),
-      (false, true) => [0.0; 4],
+      (false, true) => alpha(style.selection, style.selection[3] * 0.5),
+      (false, false) => [0.0; 4],
     };
 
     let s = st.ed.text();
-    let (ts, empty) = (style.text, s.is_empty() && !style.hint.is_empty());
+    let (ts, empty) = (style.text, s.is_empty() && !prompt.is_empty());
     match (empty, st.secure()) {
       (true, _) => {
         e.placeholder = true;
         let ts = ts.color(style.placeholder);
-        self.text_id(b).edit_text(style.hint, ts, e, node);
+        self.text_id(b).edit_text(prompt, ts, e, node, &[]);
       }
       (false, true) => {
         let dots = DOT.repeat(graphemes(s).count());
-        self.text_id(b).edit_text(&dots, ts, e, node);
+        self.text_id(b).edit_text(&dots, ts, e, node, &[]);
       }
-      (false, false) => _ = self.text_id(b).edit_text(s, ts, e, node),
+
+      // Selectable styled text in its runs; a field's misspelled words under dots.
+      (false, false) => {
+        let marks = st.spell.shown(st.ed.sel().head, st.ed.marked());
+        let tree = &mut self.st.tree;
+        let at = tree.misspelled.len() as u32;
+        tree.misspelled.extend(marks);
+        (e.misspelled, e.misspelling) = ((at, tree.misspelled.len() as u32), style.misspelling);
+        _ = self.text_id(b).edit_text(s, ts, e, node, &st.runs)
+      }
     }
 
     *self.st.store.raw::<FieldState>(b.id) = st;
@@ -771,70 +953,6 @@ impl Ui<'_> {
 }
 
 // MARK: Input methods
-
-/// The focused text field as an input method sees it: ranges are UTF-16 offsets of its text
-/// (the marked text included), rects are in the window, in points.
-pub struct TextInput<'a> {
-  ed: &'a Editor,
-  /// The last frame's layout of its text, when it shows the text as it is.
-  lay: Option<TextLayout<'a>>,
-}
-
-impl TextInput<'_> {
-  pub fn text(&self) -> &str {
-    self.ed.text()
-  }
-
-  /// The length in UTF-16 code units.
-  pub fn len(&self) -> usize {
-    utf16_len(self.ed.text())
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.ed.text().is_empty()
-  }
-
-  pub fn marked(&self) -> Option<Range<usize>> {
-    self.ed.marked().map(|r| range_to_utf16(self.ed.text(), r))
-  }
-
-  pub fn selected(&self) -> Range<usize> {
-    range_to_utf16(self.ed.text(), self.ed.sel().range())
-  }
-
-  /// The text of `r`, clamped to the text, and the range it took.
-  pub fn substring(&self, r: Range<usize>) -> (String, Range<usize>) {
-    let s = self.ed.text();
-    let b = range_from_utf16(s, r.start.min(r.end)..r.end);
-    (s[b.clone()].to_owned(), range_to_utf16(s, b))
-  }
-
-  /// Where `r` is on its first line, and the part of it there: the caret's rect when it is
-  /// empty. `None` before the field is laid out with its text.
-  pub fn rect(&self, r: Range<usize>) -> Option<(Rect, Range<usize>)> {
-    let (s, lay) = (self.ed.text(), self.lay.as_ref()?);
-    let b = range_from_utf16(s, r.start.min(r.end)..r.end);
-    let k = lay.line_of(b.start);
-    let end = b.end.min(lay.range(k).end).max(b.start);
-    let (x0, x1) = (lay.x_in(k, b.start), lay.x_in(k, end));
-    let y = lay.rect.y + k as f32 * lay.line_h;
-    let rect = Rect::new(lay.rect.x + x0, y, x1 - x0, lay.line_h);
-    Some((rect, range_to_utf16(s, b.start..end)))
-  }
-
-  /// The caret's rect, or the start of the marked text while composing: where the candidate
-  /// window goes, under it.
-  pub fn caret_rect(&self) -> Option<Rect> {
-    let r = self.marked().unwrap_or_else(|| self.selected());
-    self.rect(r.start..r.start).map(|(rect, _)| rect)
-  }
-
-  /// The offset nearest to `p` in the window.
-  pub fn index(&self, p: Point) -> Option<usize> {
-    let lay = self.lay.as_ref()?;
-    Some(to_utf16(self.ed.text(), lay.hit(p, Hit::Nearest)))
-  }
-}
 
 impl UiState {
   /// The focused text field for an input method; `None` unless an editable field that takes
@@ -847,52 +965,44 @@ impl UiState {
   }
 }
 
-/// How a text field looks: its box, text, placeholder and selection, and what it holds: one
-/// line or many, or a password. `const` builders, like [Style].
+/// How a field's text looks ([Ui::field_text]): the text, the prompt's colour, the selection's
+/// and the caret's; and the box a look draws around it (the theme's: [crate::ui::Theme::field]).
+/// `const` builders, like [Style].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FieldStyle {
-  /// The box: size, padding, background, border, radius. A single-line field lays out as a
-  /// row, a multi-line one as a column; both scroll.
-  pub frame: Style,
-  pub text: TextStyle,
-  /// Shown, in `placeholder`, while the text is empty.
-  pub hint: &'static str,
-  pub placeholder: Color,
-  pub selection: Color,
-  pub caret: Color,
+  /// The box: size, padding, background, border, radius.
+  pub(crate) frame: Style,
+  pub(crate) text: TextStyle,
+  /// The prompt's colour, shown while the text is empty.
+  pub(crate) placeholder: Color,
+  pub(crate) selection: Color,
+  pub(crate) caret: Color,
   /// The border's colour while focused; transparent keeps the frame's.
-  pub focus_border: Color,
-  /// One line, many, or a password ([FieldStyle::kind]).
-  pub kind: FieldKind,
+  pub(crate) focus_border: Color,
+  /// What is beside the text ([crate::TextField::leading]): a unit, a search's magnifier.
+  pub(crate) accessory: Color,
+  /// The dots under a misspelled word ([Ui::spell_checking]).
+  pub(crate) misspelling: Color,
 }
 
 impl FieldStyle {
-  /// A single-line field growing along its parent, with `text`'s font and colour.
+  /// A box growing along its parent, with `text`'s font and colour on one line (a multi-line
+  /// field wraps it: [crate::ui::TextFieldConfiguration::text]).
   pub const fn new(text: TextStyle) -> Self {
     Self {
       frame: Style::new().w(grow()).pad_xy(6.0, 4.0).align(Align::Start, Align::Center),
       text: text.nowrap(),
-      hint: "",
       placeholder: alpha(text.color, 0.4),
       selection: [0.25, 0.47, 0.95, 0.45],
       caret: text.color,
       focus_border: [0.0; 4],
-      kind: FieldKind::SingleLine,
+      accessory: alpha(text.color, 0.5),
+      misspelling: MISSPELLING,
     }
   }
 
   pub const fn frame(self, frame: Style) -> Self {
     Self { frame, ..self }
-  }
-
-  /// A field of `kind`: a multi-line one wraps its text, the others keep one line.
-  pub const fn kind(self, kind: FieldKind) -> Self {
-    let lines = if let FieldKind::MultiLine = kind { TextLines::Wrap } else { TextLines::NoWrap };
-    Self { text: TextStyle { lines, ..self.text }, kind, ..self }
-  }
-
-  pub const fn hint(self, hint: &'static str) -> Self {
-    Self { hint, ..self }
   }
 
   pub const fn placeholder(self, placeholder: Color) -> Self {
@@ -910,18 +1020,27 @@ impl FieldStyle {
   pub const fn focus_border(self, focus_border: Color) -> Self {
     Self { focus_border, ..self }
   }
+
+  /// The colour of what is beside the text ([crate::TextField::leading]), half the text's by
+  /// default.
+  pub const fn accessory(self, accessory: Color) -> Self {
+    Self { accessory, ..self }
+  }
+
+  /// The colour of the dots under a misspelled word, macOS's red by default.
+  pub const fn misspelling(self, misspelling: Color) -> Self {
+    Self { misspelling, ..self }
+  }
 }
 
 #[cfg(test)]
 mod tests {
-  use keyboard_types::Modifiers;
-
   use super::*;
-  use crate::NamedKey;
-  use crate::app::App;
-  use crate::harness::Harness;
+  use crate::app::{App, Event};
   use crate::scene::Size;
-  use crate::ui::{Theme, px};
+  use crate::text::Weight;
+  use crate::ui::{AttributedString, Attributes, Theme, px};
+  use crate::{Harness, Modifiers, NamedKey};
 
   const REST: Color = [0.2, 0.2, 0.2, 1.0];
   const OVER: Color = [0.0, 0.0, 1.0, 1.0];
@@ -939,9 +1058,99 @@ mod tests {
       let style = Theme::PLATES_DARK.field();
       let frame =
         b.style(Style::new().w(px(120.0)).h(px(24.0)).bg(if b.focused { OVER } else { REST }));
-      ui.with_id(b.id).row(frame, |ui| ui.field_text(&b, &style, Style::new()));
+      ui.with_id(b.id).row(frame, |ui| ui.field_text(&b, "", &style, Style::new()));
       self.seen.push(b);
     }
+  }
+
+  /// Selectable styled text, the app's value.
+  struct Styled(AttributedString);
+
+  impl App for Styled {
+    fn view(&mut self, ui: &mut Ui) {
+      let style = Theme::PLATES_LIGHT.field().text;
+      ui.id("t").selectable_text(&self.0, style);
+    }
+  }
+
+  /// Selectable styled text, or a field over `field` under the same id.
+  struct Turns(AttributedString, Option<String>);
+
+  impl App for Turns {
+    fn view(&mut self, ui: &mut Ui) {
+      let style = Theme::PLATES_LIGHT.field().text;
+      match &mut self.1 {
+        Some(text) => _ = ui.id("t").text_field(text, ""),
+        None => _ = ui.id("t").selectable_text(&self.0, style),
+      }
+    }
+  }
+
+  /// A field taking a selectable text's place under its id draws its own text without the runs.
+  #[test]
+  fn a_field_after_styled_text_drops_its_runs() {
+    let (bold, plain) = (Attributes::new().weight(Weight::Bold), Attributes::new());
+    let mut s = AttributedString::new();
+    s.push("a", bold).push("b", plain);
+    let mut h = Harness::new(Turns(s, None), Size::new(200.0, 100.0), 1.0);
+    h.frame();
+    h.app_mut().1 = Some("é".into());
+    h.frame();
+    assert_eq!(h.text(Id::of("t")), Some("é"));
+  }
+
+  /// Runs alike in their ends over a text the editor changes (`\r\n` to `\n`) are dropped, not
+  /// laid over the changed text: it draws plain, no slice inside a character.
+  #[test]
+  fn runs_over_a_text_the_editor_changed_are_dropped() {
+    let (bold, plain) = (Attributes::new().weight(Weight::Bold), Attributes::new());
+    let text = |a: &str, b: &str| {
+      let mut s = AttributedString::new();
+      s.push(a, bold).push(b, plain);
+      s
+    };
+    let mut h = Harness::new(Styled(text("abc", "de")), Size::new(200.0, 100.0), 1.0);
+    h.frame();
+    h.app_mut().0 = text("a\r\n", "é");
+    assert_eq!(h.app().0.runs().iter().map(|r| r.end).collect::<Vec<_>>(), [3, 5]);
+    h.frame();
+    assert_eq!(h.editor(Id::of("t")).unwrap().text(), "a\né");
+  }
+
+  /// A key typing into a field hides the pointer until the mouse moves, as AppKit's fields do:
+  /// text, a caret move, a deletion, a composition; a menu bar's command leaves it, and so does
+  /// typing with the OS's setting off (Windows' "Hide pointer while typing").
+  #[test]
+  fn typing_hides_the_pointer_until_the_mouse_moves() {
+    let mut h = Harness::new(Own::default(), Size::new(200.0, 100.0), 1.0);
+    h.frame();
+    h.click(10.0, 10.0);
+    h.type_text("hi");
+    assert_eq!(h.cursor(), Cursor::Hidden);
+    h.move_to(10.0, 10.0);
+    assert_eq!(h.cursor(), Cursor::Hidden, "a move to where it is");
+    h.move_to(11.0, 10.0);
+    assert_eq!(h.cursor(), Cursor::Text);
+
+    assert!(h.event(Event::Command(Command::SelectAll)));
+    assert_eq!(h.cursor(), Cursor::Text, "the menu bar's");
+    h.key(NamedKey::ArrowRight, Modifiers::empty());
+    assert_eq!(h.cursor(), Cursor::Hidden, "the caret moved");
+    h.move_to(11.0, 11.0);
+    h.key(NamedKey::Backspace, Modifiers::empty());
+    assert_eq!((h.app().text.as_str(), h.cursor()), ("h", Cursor::Hidden));
+    h.move_to(12.0, 10.0);
+    h.ime_mark("に");
+    assert_eq!(h.cursor(), Cursor::Hidden, "composing");
+    h.ime_commit("に");
+
+    // A press shows it as a move does; with the setting off typing leaves it.
+    h.press(12.0, 10.0);
+    h.release(12.0, 10.0);
+    assert_eq!(h.cursor(), Cursor::Text);
+    h.set_hide_pointer_while_typing(false);
+    h.type_text("!");
+    assert_eq!((h.app().text.as_str(), h.cursor()), ("h!に", Cursor::Text));
   }
 
   #[test]
@@ -949,7 +1158,7 @@ mod tests {
     let mut h = Harness::new(Own::default(), Size::new(200.0, 100.0), 1.0);
     h.frame();
     h.click(10.0, 10.0);
-    assert_eq!(h.rt.cursor(), Cursor::Text);
+    assert_eq!(h.cursor(), Cursor::Text);
     h.type_text("hi");
     assert_eq!(h.app().text, "hi");
     let b = *h.app().seen.last().unwrap();

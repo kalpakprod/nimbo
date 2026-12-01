@@ -17,39 +17,47 @@
 
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::mem::replace;
+use std::time::Duration;
 
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-  NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSEvent,
+  NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+  NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSEvent,
   NSEventModifierFlags, NSEventType, NSMenuItem, NSSystemColorsDidChangeNotification, NSWindow,
   NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
-  NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject, NSObjectProtocol,
-  NSPoint, NSRect, NSSize, NSString, NSUserDefaults, ns_string,
+  NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject,
+  NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL, NSUserDefaults, ns_string,
 };
 
-pub use super::app::{alert, is_main, post, send, set_presence};
+pub use super::alert::alert;
+pub use super::app::{
+  cancel_attention_request, is_main, post, request_attention, send, set_badge, set_presence,
+};
 use super::view::View;
-use super::{Pasteboard, activate, appearance, bar, mtm, overlay, titlebar};
-use crate::app::{App, Clock, Event, Runtime};
+use super::{Pasteboard, activate, appearance, bar, mtm, overlay, panel, spell, titlebar};
+use crate::app::{App, Clock, ColorScheme, Event, Runtime};
 use crate::commands::{Bar, Commands};
-use crate::shell::{Anchor, AppInfo, Main, OnChosen, Presence};
-use crate::{Config, shell};
+use crate::geom::Rect;
+use crate::open::Opened;
+use crate::shell::{Anchor, AppInfo, Main, Presence};
+use crate::window::{Control, WindowState};
+use crate::{Config, shell, tray};
 
 struct Win {
   id: u64,
   window: Retained<NSWindow>,
   view: Retained<View>,
   _delegate: Retained<WindowDelegate>,
-  /// Shown and not hidden since: it counts for the Dock. Never an overlay.
+  /// Shown and not hidden since: it counts for the Dock. Never an overlay or a tray window.
   shown: bool,
   overlay: Option<Anchor>,
+  /// A tray window's icon ([panel]).
+  tray: Option<Rect>,
 }
 
 /// What a closed window leaves: let go after AppKit's call that closed it ([release]).
@@ -70,14 +78,10 @@ struct Shell {
   /// The system asked to quit (`applicationShouldTerminate:` answered «later»): the process ends
   /// once the app has finished.
   terminating: bool,
-  /// The app's name and delegate, the menu bar's target; the app's answer to an item of its own
-  /// chosen there, once it set the bar ([set_commands]), the items chosen it has yet to see and
-  /// whether it runs.
+  /// The app's name and delegate, the menu bar's target, and whether the app set the bar
+  /// ([set_commands]).
   name: &'static str,
   delegate: Option<Retained<Delegate>>,
-  chosen: Option<OnChosen>,
-  picked: VecDeque<usize>,
-  choosing: bool,
   commands: bool,
 }
 
@@ -122,18 +126,28 @@ define_class!(
       NSApplicationTerminateReply::TerminateLater
     }
 
-    /// Windows close; the app quits only through [quit] (`nimbo::run_example` quits when its
-    /// window closes).
+    /// Windows close; the app quits only through [quit] (an example quits when its window
+    /// closes: `examples/common/example.rs`).
     #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
     fn should_terminate_after_last(&self, _app: &NSApplication) -> bool {
       false
     }
 
-    /// Opened again while it runs: LaunchServices starts no second process but tells.
+    /// Opened again while it runs (the Dock icon, Finder, `open`): LaunchServices starts no
+    /// second process but tells ([reopen]).
     #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
     fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
-      defer(shell::reopened);
-      false
+      reopen(defer)
+    }
+
+    /// Documents and links the app is opened with, at launch (during `finishLaunching`, after
+    /// `start`) and while it runs: Finder's double click and "Open With", a drop on the Dock
+    /// icon, `open`, a link of the app's scheme (AppKit's `kAEGetURL` comes here too). The app's
+    /// hook runs from the main queue ([crate::Main::on_open]).
+    #[unsafe(method(application:openURLs:))]
+    fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
+      let items = urls.iter().filter_map(|u| opened(&u)).collect();
+      defer(move || shell::opened_with(&mut Main::here(), items));
     }
   }
 
@@ -156,22 +170,9 @@ define_class!(
     /// An item of the app's own in the menu bar ([set_commands]), by its action's number.
     #[unsafe(method(chosen:))]
     fn chosen(&self, sender: Option<&AnyObject>) {
-      let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
-      shell(|s| s.picked.push_back(item.tag() as usize));
-      // One at a time: an item chosen in a nested loop of the answer runs after it, by the bar
-      // set then.
-      if shell(|s| replace(&mut s.choosing, true)) {
-        return;
+      if let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) {
+        shell::chosen(item.tag() as usize);
       }
-
-      while let Some(n) = shell(|s| s.picked.pop_front()) {
-        let Some(mut f) = shell(|s| s.chosen.take()) else { break };
-        f(&mut Main::here(), n);
-        // Kept unless it set another.
-        shell(|s| _ = s.chosen.get_or_insert(f));
-      }
-
-      shell(|s| s.choosing = false);
     }
   }
 );
@@ -183,13 +184,28 @@ impl Delegate {
   }
 }
 
+/// A file URL as its path (a file reference URL too), another as its string.
+fn opened(url: &NSURL) -> Option<Opened> {
+  if let Some(path) = url.filePathURL().and_then(|u| u.path()) {
+    return Some(Opened::File(path.to_string().into()));
+  }
+
+  url.absoluteString().map(|s| Opened::Url(s.to_string()))
+}
+
+/// The answer to a reopen: the app's hook runs from `later` ([shell::reopened]), and AppKit goes
+/// on with its own (yes), as a Mac app does: with no window on screen a minimized one comes back,
+/// hook or not.
+fn reopen(later: impl FnOnce(fn())) -> bool {
+  later(shell::reopened);
+  true
+}
+
 /// The menu bar from `bar` for the app's name: the app's commands ([crate::Main::set_commands]),
-/// which replace the standard bar set after `start`, and the answer to its items.
-pub fn set_commands(bar: &dyn Fn(&str) -> Bar, chosen: OnChosen) {
+/// which replace the standard bar set after `start`.
+pub fn set_commands(bar: &dyn Fn(&str) -> Bar) {
   let set = shell(|s| {
-    // Items chosen in the old bar have numbers of their own.
-    (s.chosen, s.commands) = (Some(chosen), true);
-    s.picked.clear();
+    s.commands = true;
     Some((s.name, s.delegate.clone()?))
   });
   if let Some((name, delegate)) = set {
@@ -231,8 +247,8 @@ pub fn run(info: &AppInfo, start: impl FnOnce(&mut Main)) {
   };
   let name = info.name;
   shell(|s| *s = Shell { name, delegate: Some(delegate.clone()), ..Shell::default() });
-  super::app::set_presence(info.presence);
-  if info.presence == Presence::Regular {
+  super::app::set_presence(info.get_presence());
+  if info.get_presence() == Presence::Regular {
     activate(mtm);
   }
 
@@ -287,6 +303,20 @@ pub fn terminating() -> bool {
   shell(|s| s.terminating)
 }
 
+/// The app's light or dark ([crate::Main::set_color_scheme]): `NSApp.appearance`, Aqua, Dark Aqua
+/// or nil (System Settings'), which everything AppKit draws for the app inherits; each view hears
+/// it in `viewDidChangeEffectiveAppearance` and here again (the runtime drops repeats).
+pub fn set_color_scheme(scheme: Option<ColorScheme>) {
+  let named =
+    |dark: bool| unsafe { if dark { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } };
+  let look = scheme.and_then(|s| NSAppearance::appearanceNamed(named(s.is_dark())));
+  NSApplication::sharedApplication(mtm()).setAppearance(look.as_deref());
+  super::tray::follow_app();
+  for view in views() {
+    view.send(Event::Appearance(appearance()));
+  }
+}
+
 /// A window is shown: the app is in the Dock ([super::app::sync_presence]).
 pub(super) fn any_shown() -> bool {
   shell(|s| s.windows.iter().any(|w| w.shown))
@@ -327,10 +357,17 @@ define_class!(
       }
     }
 
+    /// A tray window closes as it loses the keys, once AppKit is done.
     #[unsafe(method(windowDidResignKey:))]
     fn did_resign_key(&self, _note: &NSNotification) {
-      if let Some(view) = view(self.ivars().id.get()) {
+      let id = self.ivars().id.get();
+      if let Some(view) = view(id) {
         view.focus(false);
+      }
+
+      if shell(|s| s.windows.iter().any(|w| w.id == id && w.tray.is_some())) {
+        tray::window::dismissed(id);
+        defer(move || close(id));
       }
     }
 
@@ -360,6 +397,32 @@ define_class!(
     #[unsafe(method(windowDidExitFullScreen:))]
     fn did_exit_full_screen(&self, _note: &NSNotification) {
       self.wake();
+      self.changed();
+    }
+
+    #[unsafe(method(windowDidEnterFullScreen:))]
+    fn did_enter_full_screen(&self, _note: &NSNotification) {
+      self.changed();
+    }
+
+    #[unsafe(method(windowDidMove:))]
+    fn did_move(&self, _note: &NSNotification) {
+      self.changed();
+    }
+
+    #[unsafe(method(windowDidResize:))]
+    fn did_resize(&self, _note: &NSNotification) {
+      self.changed();
+    }
+
+    #[unsafe(method(windowDidMiniaturize:))]
+    fn did_miniaturize(&self, _note: &NSNotification) {
+      self.changed();
+    }
+
+    #[unsafe(method(windowDidDeminiaturize:))]
+    fn did_deminiaturize(&self, _note: &NSNotification) {
+      self.changed();
     }
 
     #[unsafe(method(windowDidFailToEnterFullScreen:))]
@@ -396,6 +459,13 @@ impl WindowDelegate {
       view.wake();
     }
   }
+
+  /// The window's state changed: the app hears of it ([crate::Event::Window]).
+  fn changed(&self) {
+    if let Some(view) = view(self.ivars().id.get()) {
+      view.window_changed();
+    }
+  }
 }
 
 pub(super) fn view(id: u64) -> Option<Retained<View>> {
@@ -415,9 +485,10 @@ pub fn open(cfg: &Config, app: Box<dyn App>, ty: TypeId) -> u64 {
   let mtm = mtm();
   let size = NSSize::new(cfg.size.w as f64, cfg.size.h as f64);
   let frame = NSRect::new(NSPoint::new(0.0, 0.0), size);
-  let window = match cfg.overlay {
-    Some(_) => overlay::panel(mtm, frame),
-    None => {
+  let window = match (cfg.overlay, cfg.tray) {
+    (Some(_), _) => overlay::panel(mtm, frame),
+    (None, Some(icon)) => panel::panel(mtm, frame, icon),
+    (None, None) => {
       let mut style =
         NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
       style.set(NSWindowStyleMask::Resizable, cfg.resizable);
@@ -443,16 +514,24 @@ pub fn open(cfg: &Config, app: Box<dyn App>, ty: TypeId) -> u64 {
 
   let min = cfg.min();
   window.setContentMinSize(NSSize::new(min.w as f64, min.h as f64));
+  if let Some(max) = cfg.max() {
+    window.setContentMaxSize(NSSize::new(max.w as f64, max.h as f64));
+  }
 
   let scale = window.backingScaleFactor() as f32;
   let mut rt = Runtime::new(app, cfg.size, scale, Clock::real(), Box::new(Pasteboard));
   rt.event(Event::Appearance(appearance()));
   rt.set_native_menus(true);
+  rt.set_spell_checker(spell::checker);
   let view = View::new(mtm, frame, rt, cfg.overlay);
   window.setContentView(Some(&view));
+  if cfg.tray.is_some() {
+    panel::round(&view);
+  }
+
   // The title bar over the content, read again before each frame.
   if cfg.unified {
-    let bar = titlebar::read(&view, &window, cfg.title);
+    let bar = titlebar::read(&view, &window);
     view.try_runtime(|rt| rt.set_titlebar(Some(bar)));
   }
 
@@ -468,10 +547,16 @@ pub fn open(cfg: &Config, app: Box<dyn App>, ty: TypeId) -> u64 {
 
   view.prepare();
   window.center();
+  view.window_changed();
   window.makeFirstResponder(Some(&view));
-  let win = Win { id, window, view, _delegate: delegate, shown: false, overlay: cfg.overlay };
+  let (shown, overlay, tray) = (false, cfg.overlay, cfg.tray);
+  let win = Win { id, window, view, _delegate: delegate, shown, overlay, tray };
   shell(|s| s.windows.push(win));
   shell::opened(id, ty);
+  if cfg.tray.is_some() {
+    tray::window::opened(id);
+  }
+
   if !cfg.hidden {
     front(id);
   }
@@ -481,15 +566,19 @@ pub fn open(cfg: &Config, app: Box<dyn App>, ty: TypeId) -> u64 {
 
 pub fn front(id: u64) {
   let mtm = mtm();
-  let Some((window, overlay)) = shell(|s| {
+  let Some((window, overlay, tray)) = shell(|s| {
     let w = s.windows.iter_mut().find(|w| w.id == id)?;
-    w.shown = w.overlay.is_none();
-    Some((w.window.clone(), w.overlay))
+    w.shown = w.overlay.is_none() && w.tray.is_none();
+    Some((w.window.clone(), w.overlay, w.tray))
   }) else {
     return;
   };
   if let Some(anchor) = overlay {
     return overlay::show(&window, anchor);
+  }
+
+  if tray.is_some() {
+    return panel::show(&window);
   }
 
   super::app::sync_presence();
@@ -554,11 +643,43 @@ pub fn with_app(id: u64, f: &mut dyn FnMut(&mut dyn App)) -> bool {
   view.try_runtime(|rt| f(&mut *rt.app)).is_some()
 }
 
+/// Asks window `id` for `c` as its app would ([Runtime::control]), done at once; while its
+/// runtime is busy up the stack, tried again a moment later from the main queue.
+pub fn control(id: u64, c: Control) {
+  let Some(view) = view(id) else { return };
+  let mut c = Some(c);
+  view.try_runtime(|rt| c.take().map(|c| rt.control(c)));
+  match c {
+    Some(c) => post(Duration::from_millis(16), Box::new(move || control(id, c))),
+    None => view.apply_asks(),
+  }
+}
+
+/// Window `id` as the OS last told its app ([crate::WindowControl::state]); `None` while it is
+/// busy up the stack or gone.
+pub fn state(id: u64) -> Option<WindowState> {
+  view(id)?.with_ui(|ui| ui.window.state)
+}
+
 /// Lets go of the closed windows, their views and runtimes (the apps drop): from the main queue
 /// after AppKit's call that closed them, or as the app ends, whichever comes first.
 fn release() {
   for gone in shell(|s| std::mem::take(&mut s.gone)) {
     gone.window.setContentView(None);
     drop(gone);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A Dock click with no hook set still lets AppKit bring a minimized window back; the hook, set
+  /// or not, runs later.
+  #[test]
+  fn reopen_lets_appkit_restore() {
+    let mut hook = None;
+    assert!(reopen(|f| hook = Some(f)));
+    assert_eq!(hook.map(|f| f as usize), Some(shell::reopened as fn() as usize));
   }
 }
