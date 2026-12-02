@@ -24,9 +24,11 @@ const START: Duration = Duration::from_millis(500);
 /// `zwlr_foreign_toplevel_handle_v1.state`'s activated, and the handle's `destroy`.
 const ACTIVATED: u32 = 2;
 const DESTROY: u32 = 7;
-/// Terminals whose `app_id`'s last part isn't their process's name.
-const NAMES: [(&str, &str); 4] = [
+/// Terminals whose `app_id`'s last part isn't their process's name (an X client's is its
+/// `WM_CLASS`, any case).
+const NAMES: [(&str, &str); 5] = [
   ("org.gnome.Terminal", "gnome-terminal-"),
+  ("gnome-terminal", "gnome-terminal-"),
   ("org.gnome.Console", "kgx"),
   ("org.wezfurlong.wezterm", "wezterm-gui"),
   ("com.mitchellh.ghostty", "ghostty"),
@@ -147,7 +149,8 @@ pub fn current() -> Option<Focused> {
 /// The process name [crate::paste] knows a terminal by: the table's, else the `app_id`'s last
 /// part, lowercase (`org.kde.konsole` is `konsole`).
 fn name(app_id: &str) -> String {
-  let mapped = NAMES.iter().find(|(id, _)| *id == app_id).map(|(_, name)| name.to_string());
+  let mapped =
+    NAMES.iter().find(|(id, _)| id.eq_ignore_ascii_case(app_id)).map(|(_, name)| name.to_string());
   mapped.unwrap_or_else(|| app_id.rsplit('.').next().unwrap_or(app_id).to_lowercase())
 }
 
@@ -272,5 +275,6 @@ mod tests {
     assert_eq!(name("kitty"), "kitty");
     assert_eq!(name("org.kde.konsole"), "konsole");
     assert_eq!(name("org.gnome.Ptyxis"), "ptyxis");
+    assert_eq!(name("Gnome-terminal"), "gnome-terminal-");
   }
 }
