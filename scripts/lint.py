@@ -785,9 +785,9 @@ PLACES = {
         for os, names in (
             (
                 "linux",
-                "activity autostart desktop focus grab hardware hotkey input_source instance",
+                "activity autostart datactl desktop focus grab hardware hotkey input_source instance",
             ),
-            ("linux", "keychain network open paste post remote session uninstall write"),
+            ("linux", "keychain network open paste post remote session uninstall vkbd wl write"),
             ("macos", "activity autostart desktop focus hardware hotkey hotkey/carbon"),
             ("macos", "input_source keychain network open paste permissions post session uninstall"),
             ("windows", "activity autostart desktop focus hardware hotkey input_source instance"),

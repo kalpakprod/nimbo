@@ -137,6 +137,11 @@ pub(super) fn clipboard() -> Option<Rc<State>> {
   on.then(session).and_then(Result::ok).filter(|s| s.clipboard.get())
 }
 
+/// A session already runs with the clipboard: none is started.
+pub(super) fn serving() -> bool {
+  SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| s.clipboard.get()))
+}
+
 /// A session on a connection of its own, its signals followed from the start.
 fn start() -> Result<Rc<State>, String> {
   let (session, clipboard, restorable) = (RefCell::default(), Cell::default(), Cell::default());
@@ -334,7 +339,7 @@ fn read(s: &State, kind: &str) -> Option<Vec<u8>> {
 }
 
 /// One turn of the main loop, or a short sleep when nothing was waiting.
-fn turn() {
+pub(super) fn turn() {
   NESTED.set(NESTED.get() + 1);
   let idle = unsafe { (gtk().g_main_context_iteration)(null_mut(), 0) } == 0;
   NESTED.set(NESTED.get() - 1);
@@ -348,7 +353,7 @@ unsafe extern "C" {
 }
 
 /// A transfer's descriptor as a file, `nonblock` or not, whichever way the portal gave it.
-fn file(fd: OwnedFd, nonblock: bool) -> File {
+pub(super) fn file(fd: OwnedFd, nonblock: bool) -> File {
   // `F_GETFL`, `F_SETFL` and `O_NONBLOCK`.
   let (get, set, flag) = (3, 4, 0o4000);
   let flags = unsafe { fcntl(fd.as_raw_fd(), get) } & !flag;

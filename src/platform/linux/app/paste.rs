@@ -8,7 +8,8 @@
 //! RemoteDesktop session's clipboard does all of it ([super::remote]) once the desktop gave it,
 //! its targets the MIME types; else XWayland's CLIPBOARD, which the compositor shares with the
 //! Wayland apps (GNOME 42 has no Clipboard portal, and takes XWayland's selection without the
-//! focus) once it read the targets: an offer waits for that ([taken]). None without XWayland.
+//! focus) once it read the targets: an offer waits for that ([taken]); before XWayland, the
+//! compositor's data control, where it has it (wlroots', Hyprland: [datactl]). None without either.
 //! X11 and Wayland keep no change count. On the main thread while the app runs.
 
 use std::cell::{Cell, RefCell};
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use super::super::dl::fns;
 use super::super::{CLIPBOARD, Fp, Gtk, P, display, lib, load};
-use super::{remote, running};
+use super::{datactl, remote, running};
 use crate::clipboard::Snapshot;
 
 // What the plain-text clipboard ([super::super::clipboard]) doesn't need.
@@ -142,6 +143,10 @@ pub fn snapshot() -> Option<Snapshot> {
     return Some(remote::snapshot(&r));
   }
 
+  if datactl::available() {
+    return Some(datactl::snapshot());
+  }
+
   let (s, _, c) = clip()?;
   let mut snapshot = Snapshot::default();
   // No targets: empty, or an owner that did not answer, which a restore must not empty.
@@ -258,6 +263,15 @@ fn contents(s: &Selection, c: P, target: P) -> Option<Vec<u8>> {
 /// clipboard manager stores it.
 pub fn restore(snapshot: Snapshot) -> bool {
   let types: Vec<_> = snapshot.items.into_iter().flatten().collect();
+  if remote::clipboard().is_none() && datactl::available() {
+    if types.is_empty() {
+      SERVED.set(None);
+      return datactl::clear();
+    }
+
+    return serve(types, None).is_some();
+  }
+
   if remote::clipboard().is_some() {
     // The portal can't empty the clipboard: what it asks for of the app's own is not there.
     if types.is_empty() {
@@ -283,13 +297,26 @@ pub fn restore(snapshot: Snapshot) -> bool {
   served
 }
 
+/// Plain text as if copied, through data control where the compositor has it ([datactl]): GTK's
+/// own Wayland clipboard needs the keyboard focus there; false elsewhere, and while the portal's
+/// session serves the clipboard. A copy starts no session: only a paste asks the desktop.
+pub fn write_text(text: &str) -> bool {
+  if !datactl::available() || remote::serving() {
+    return false;
+  }
+
+  let types = TEXT.iter().map(|t| (t.to_string(), text.as_bytes().to_vec())).collect();
+  controlled(NEXT.replace(NEXT.get() + 1), types, None).is_some()
+}
+
 pub fn offer(text: &str, on_read: Option<OnRead>) -> Option<u64> {
   let mut types: Vec<_> = TEXT.iter().map(|t| (t.to_string(), text.as_bytes().to_vec())).collect();
   types.push((MARKER.0.into(), MARKER.1.to_vec()));
   let id = serve(types, on_read)?;
   // Not the Wayland apps' (KWin takes XWayland's selection only from an X window in focus), or
   // another owner's since.
-  if display::wayland() && remote::clipboard().is_none() && !(taken() && holds(id)) {
+  let xwayland = display::wayland() && remote::clipboard().is_none() && !datactl::available();
+  if xwayland && !(taken() && holds(id)) {
     UNREACHED.set(id);
   }
 
@@ -356,6 +383,10 @@ fn serve(types: Vec<(String, Vec<u8>)>, on_read: Option<OnRead>) -> Option<u64> 
     return None;
   }
 
+  if datactl::available() {
+    return controlled(id, types, on_read);
+  }
+
   let (s, _, c) = clip()?;
   let names: Vec<&str> = types.iter().map(|t| t.0.as_str()).collect();
   if !take(s, c, &names, (get as Fp, clear as Fp), id) {
@@ -384,6 +415,19 @@ unsafe fn set(s: &Selection, out: P, bytes: &[u8]) {
     let target = (s.gtk_selection_data_get_target)(out);
     (s.gtk_selection_data_set)(out, target, 8, bytes.as_ptr(), len);
   }
+}
+
+/// Serves `types` as `id` through data control ([datactl]).
+fn controlled(id: u64, types: Types, on_read: Option<OnRead>) -> Option<u64> {
+  let names: Vec<String> = types.iter().map(|t| t.0.clone()).collect();
+  // Set before it serves: a read comes only once the compositor has it.
+  SERVED.set(Some(Served { id, types, on_read }));
+  if !datactl::offer(&names, id) {
+    SERVED.set(None);
+    return None;
+  }
+
+  Some(id)
 }
 
 /// `GtkClipboardGetFunc`: a reader wants target number `info` of what `data` (an id) serves.
@@ -432,6 +476,11 @@ pub(super) fn serving() -> bool {
 /// Another owner took the clipboard: what the app served goes.
 pub(super) fn lost() {
   SERVED.set(None);
+}
+
+/// Another owner took what the app served as `id`: it goes, unless the app serves another since.
+pub(super) fn lost_if(id: u64) {
+  SERVED.with_borrow_mut(|s| _ = s.take_if(|s| s.id == id));
 }
 
 /// `GtkClipboardClearFunc`: another owner took the selection (or the app replaced it).

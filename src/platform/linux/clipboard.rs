@@ -47,6 +47,11 @@ impl Clipboard for Clip {
   /// text; with other types, each served as its target.
   fn write(&mut self, contents: Contents) {
     if let Contents { text: Some(s), html: None, png: None } = &contents {
+      // A compositor with data control takes it without the focus, which GTK's write needs there.
+      if paste::write_text(s) {
+        return;
+      }
+
       let len = s.len().min(c_int::MAX as usize) as c_int;
       unsafe { (gtk().gtk_clipboard_set_text)(self.0, s.as_ptr().cast(), len) };
       return;
