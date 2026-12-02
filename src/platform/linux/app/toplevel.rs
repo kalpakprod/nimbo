@@ -11,7 +11,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -48,11 +48,13 @@ struct State {
   next: u64,
 }
 
-/// Not asked yet, asked of the main thread, running, or none (no compositor's manager).
+/// Not asked yet, asked of the main thread, starting, running, or none (no compositor's manager,
+/// or it stopped telling).
 const NEW: u8 = 0;
 const ASKED: u8 = 1;
-const ON: u8 = 2;
-const OFF: u8 = 3;
+const STARTING: u8 = 2;
+const ON: u8 = 3;
+const OFF: u8 = 4;
 static PHASE: AtomicU8 = AtomicU8::new(NEW);
 static STATE: Mutex<State> = Mutex::new(State { windows: Vec::new(), next: 1 });
 static STARTED: Condvar = Condvar::new();
@@ -100,30 +102,31 @@ fn protocol() -> &'static Protocol {
   })
 }
 
-/// The compositor tells its windows, so the focus is known ([current]); on the main thread it
-/// starts the tracking, from another it says whether it runs.
+/// The compositor tells its windows, so the focus is known ([current]), also while the tracking
+/// starts; on the main thread it starts it, from another it says whether it started.
 pub fn known() -> bool {
   if wl::main() {
     start();
   }
 
-  PHASE.load(Ordering::Acquire) == ON
+  matches!(PHASE.load(Ordering::Acquire), STARTING | ON)
 }
 
 /// The activated window (on the main thread as the compositor has it now, elsewhere at the loop's
 /// last turn); `None` for none or several (Sway's focused container: none takes the keys), or
 /// where the compositor doesn't tell ([known]).
 pub fn current() -> Option<Focused> {
-  if !wl::main() && PHASE.load(Ordering::Acquire) != ON {
+  if !wl::main() && PHASE.load(Ordering::Acquire) < ON {
     wait();
   }
 
-  if !known() {
-    return None;
+  if wl::main() && known() && PHASE.load(Ordering::Acquire) == ON {
+    wl::client()?.roundtrip();
   }
 
-  if wl::main() {
-    wl::client()?.roundtrip();
+  // Also none while it starts (a callback of its roundtrip asks): its windows aren't all told.
+  if PHASE.load(Ordering::Acquire) != ON {
+    return None;
   }
 
   let state = STATE.lock().ok()?;
@@ -165,10 +168,10 @@ unsafe extern "C" fn on_start(_: P) -> c_int {
 }
 
 /// Binds the manager once, on the main thread: the windows come at the roundtrip, which may run
-/// a callback that looks at the focus again (a clipboard read's): that one finds it not started.
+/// a callback that looks at the focus again (a clipboard read's) and finds it starting.
 fn start() {
-  static STARTING: AtomicBool = AtomicBool::new(false);
-  if PHASE.load(Ordering::Acquire) >= ON || STARTING.swap(true, Ordering::AcqRel) {
+  let new = |p| (p < STARTING).then_some(STARTING);
+  if PHASE.try_update(Ordering::AcqRel, Ordering::Acquire, new).is_err() {
     return;
   }
 
@@ -183,9 +186,10 @@ fn start() {
     None => OFF,
   };
 
-  // Under the lock, so a [wait] between its look at the phase and its sleep doesn't miss it.
+  // Under the lock, so a [wait] between its look at the phase and its sleep doesn't miss it; off
+  // if the compositor stopped telling at the roundtrip.
   let _state = STATE.lock();
-  PHASE.store(phase, Ordering::Release);
+  _ = PHASE.compare_exchange(STARTING, phase, Ordering::AcqRel, Ordering::Acquire);
   STARTED.notify_all();
 }
 
