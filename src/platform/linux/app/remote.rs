@@ -334,7 +334,7 @@ fn read(s: &State, kind: &str) -> Option<Vec<u8>> {
 }
 
 /// One turn of the main loop, or a short sleep when nothing was waiting.
-fn turn() {
+pub(super) fn turn() {
   NESTED.set(NESTED.get() + 1);
   let idle = unsafe { (gtk().g_main_context_iteration)(null_mut(), 0) } == 0;
   NESTED.set(NESTED.get() - 1);
@@ -348,7 +348,7 @@ unsafe extern "C" {
 }
 
 /// A transfer's descriptor as a file, `nonblock` or not, whichever way the portal gave it.
-fn file(fd: OwnedFd, nonblock: bool) -> File {
+pub(super) fn file(fd: OwnedFd, nonblock: bool) -> File {
   // `F_GETFL`, `F_SETFL` and `O_NONBLOCK`.
   let (get, set, flag) = (3, 4, 0o4000);
   let flags = unsafe { fcntl(fd.as_raw_fd(), get) } & !flag;

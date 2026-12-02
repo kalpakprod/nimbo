@@ -10,8 +10,8 @@
 //! selection's offer through a pipe, all within [READ] (the owner is another app: one of the
 //! app's own is what it serves); the source's `cancelled` is another owner's taking it.
 
-use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char, c_int, c_short};
+use std::cell::{Cell, RefCell};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -21,23 +21,10 @@ use std::time::{Duration, Instant};
 
 use super::super::{Fp, P};
 use super::paste::{self, META};
+use super::remote;
 use super::wl::{self, Arg, Client, Interface};
 use crate::clipboard::Snapshot;
 
-// glibc's, <poll.h>.
-unsafe extern "C" {
-  fn poll(fds: *mut PollFd, n: u64, timeout: c_int) -> c_int;
-}
-
-/// `struct pollfd`.
-#[repr(C)]
-struct PollFd {
-  fd: c_int,
-  events: c_short,
-  revents: c_short,
-}
-
-const POLLIN: c_short = 1;
 /// How long the selection's owner may take to give its types.
 const READ: Duration = Duration::from_millis(500);
 /// The manager's, the device's, the source's and the offer's requests.
@@ -123,6 +110,7 @@ fn protocols() -> Option<&'static [Protocol; 2]> {
 }
 
 /// The app's data device: its client, protocol, manager and device.
+#[derive(Clone, Copy)]
 struct Device {
   client: &'static Client,
   protocol: &'static Protocol,
@@ -140,7 +128,8 @@ struct State {
 }
 
 thread_local! {
-  static DEVICE: RefCell<Option<Option<Device>>> = const { RefCell::new(None) };
+  /// Made at the first use; `None` where the compositor has no data control, or the seat went.
+  static DEVICE: Cell<Option<Option<Device>>> = const { Cell::new(None) };
   static STATE: RefCell<State> = RefCell::default();
 }
 
@@ -149,9 +138,19 @@ pub(super) fn available() -> bool {
   with(|_| ()).is_some()
 }
 
+/// `f` with the device, copied out: a roundtrip in `f` dispatches events that change [DEVICE].
 fn with<R>(f: impl FnOnce(&Device) -> R) -> Option<R> {
   let client = wl::client()?;
-  DEVICE.with_borrow_mut(|d| d.get_or_insert_with(|| make(client)).as_ref().map(f))
+  let device = DEVICE.get().unwrap_or_else(|| {
+    let d = make(client);
+    // Unless the seat went during the roundtrip.
+    if DEVICE.get().is_none() {
+      DEVICE.set(Some(d));
+    }
+
+    d
+  });
+  device.as_ref().map(f)
 }
 
 fn make(client: &'static Client) -> Option<Device> {
@@ -282,6 +281,12 @@ pub(super) fn snapshot() -> Snapshot {
   // One wait for them all: an owner that doesn't answer one type answers none.
   let (mut types, deadline) = (Vec::new(), Instant::now() + READ);
   for kind in kinds.into_iter().filter(|k| !META.contains(&k.as_str())) {
+    // The loop turns while it reads: another owner may have taken the selection, its offer gone.
+    if STATE.with_borrow(|s| s.selection) != Some(offer) {
+      snapshot.missing += 1;
+      continue;
+    }
+
     match receive(client, offer as P, &kind, deadline) {
       Some(bytes) => types.push((kind, bytes)),
       None => snapshot.missing += 1,
@@ -295,9 +300,10 @@ pub(super) fn snapshot() -> Snapshot {
   snapshot
 }
 
-/// Type `kind` of `offer`, read until its owner closes the pipe, or none at `deadline`.
+/// Type `kind` of `offer`, read as it comes while the main loop turns (the owner may be the app,
+/// GTK serving it there) until its owner closes the pipe, or none at `deadline`.
 fn receive(client: &Client, offer: P, kind: &str, deadline: Instant) -> Option<Vec<u8>> {
-  let (mut reader, writer) = std::io::pipe().ok()?;
+  let (reader, writer) = std::io::pipe().ok()?;
   let name = CString::new(kind).ok()?;
   wl::marshal(
     offer,
@@ -308,19 +314,17 @@ fn receive(client: &Client, offer: P, kind: &str, deadline: Instant) -> Option<V
   client.flush();
   // The owner has its copy: the pipe ends when it closes that.
   drop(writer);
-  let (mut bytes, mut chunk) = (Vec::new(), [0u8; 64 * 1024]);
-  loop {
-    let left = deadline.saturating_duration_since(Instant::now()).as_millis() as c_int;
-    let mut fd = PollFd { fd: reader.as_raw_fd(), events: POLLIN, revents: 0 };
-    if left == 0 || unsafe { poll(&mut fd, 1, left) } <= 0 {
-      return None;
-    }
-
-    match reader.read(&mut chunk) {
+  let (mut file, mut bytes, mut chunk) =
+    (remote::file(reader.into(), true), Vec::new(), [0; 16384]);
+  while Instant::now() < deadline {
+    match file.read(&mut chunk) {
       Ok(0) => return Some(bytes),
       Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+      Err(e) if e.kind() == ErrorKind::WouldBlock => remote::turn(),
       Err(e) if e.kind() == ErrorKind::Interrupted => {}
       Err(_) => return None,
     }
   }
+
+  None
 }
