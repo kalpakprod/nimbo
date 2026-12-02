@@ -110,8 +110,9 @@ pub fn known() -> bool {
   PHASE.load(Ordering::Acquire) == ON
 }
 
-/// The activated window now; `None` when no window has the focus, or the compositor doesn't
-/// tell ([known]).
+/// The activated window (on the main thread as the compositor has it now, elsewhere at the loop's
+/// last turn); `None` for none or several (Sway's focused container: none takes the keys), or
+/// where the compositor doesn't tell ([known]).
 pub fn current() -> Option<Focused> {
   if !wl::main() && PHASE.load(Ordering::Acquire) != ON {
     wait();
@@ -121,8 +122,17 @@ pub fn current() -> Option<Focused> {
     return None;
   }
 
+  if wl::main() {
+    wl::client()?.roundtrip();
+  }
+
   let state = STATE.lock().ok()?;
-  let w = state.windows.iter().find(|w| w.activated)?;
+  let mut activated = state.windows.iter().filter(|w| w.activated);
+  let w = activated.next()?;
+  if activated.next().is_some() {
+    return None;
+  }
+
   Some(Focused {
     pid: 0,
     name: name(&w.app_id),
