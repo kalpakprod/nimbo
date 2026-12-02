@@ -10,10 +10,10 @@
 //!
 //! The shortcut is ⌘V on macOS and Ctrl+V elsewhere, Ctrl+Shift+V into a terminal on Linux (Ctrl+V
 //! is the shell's quoted insert there), known by its `/proc/<pid>/comm` where the focus is known
-//! (X11). Posting it needs Accessibility on macOS; on Wayland the first paste starts the
-//! RemoteDesktop portal's session (unless [crate::keys::ready]), whose dialog waits for the user's
-//! answer, up to 60 s: [text] returns after it, so a caller off the main thread
-//! ([crate::Proxy::call]) waits [PORTAL_WAIT] there.
+//! (X11; on Sway and Hyprland by its `app_id`). Posting it needs Accessibility on macOS; on Wayland
+//! the first paste starts the RemoteDesktop portal's session (unless [crate::keys::ready]), whose
+//! dialog waits for the user's answer, up to 60 s: [text] returns after it, so a caller off the
+//! main thread ([crate::Proxy::call]) waits [PORTAL_WAIT] there.
 //!
 //! ```no_run
 //! use nimbo::paste::{self, Paste};

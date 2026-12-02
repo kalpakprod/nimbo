@@ -24,7 +24,7 @@ const START: Duration = Duration::from_millis(500);
 /// `zwlr_foreign_toplevel_handle_v1.state`'s activated, and the handle's `destroy`.
 const ACTIVATED: u32 = 2;
 const DESTROY: u32 = 7;
-/// Terminals whose `app_id` isn't their process's name.
+/// Terminals whose `app_id`'s last part isn't their process's name.
 const NAMES: [(&str, &str); 4] = [
   ("org.gnome.Terminal", "gnome-terminal-"),
   ("org.gnome.Console", "kgx"),
@@ -131,10 +131,11 @@ pub fn current() -> Option<Focused> {
   })
 }
 
-/// The process name [crate::paste] knows a terminal by, else the `app_id` as it is.
+/// The process name [crate::paste] knows a terminal by: the table's, else the `app_id`'s last
+/// part, lowercase (`org.kde.konsole` is `konsole`).
 fn name(app_id: &str) -> String {
   let mapped = NAMES.iter().find(|(id, _)| *id == app_id).map(|(_, name)| name.to_string());
-  mapped.unwrap_or_else(|| app_id.to_lowercase())
+  mapped.unwrap_or_else(|| app_id.rsplit('.').next().unwrap_or(app_id).to_lowercase())
 }
 
 /// From another thread: asks the main thread to start, and waits for it at most [START].
@@ -170,6 +171,8 @@ fn start() {
     None => OFF,
   };
 
+  // Under the lock, so a [wait] between its look at the phase and its sleep doesn't miss it.
+  let _state = STATE.lock();
   PHASE.store(phase, Ordering::Release);
   STARTED.notify_all();
 }
@@ -217,8 +220,10 @@ struct Array {
 }
 
 unsafe extern "C" fn state(_: P, handle: P, states: *const Array) {
-  // SAFETY: libwayland's array of the event, `size` bytes of u32 states.
-  let all = unsafe { std::slice::from_raw_parts((*states).data, (*states).size / 4) };
+  // SAFETY: libwayland's array of the event, `size` bytes of u32 states; no data when empty.
+  let (data, size) = unsafe { ((*states).data, (*states).size) };
+  let all =
+    if data.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(data, size / 4) } };
   let activated = all.contains(&ACTIVATED);
   with(handle, |w| w.pending.1 = Some(activated));
 }
@@ -249,5 +254,7 @@ mod tests {
     assert_eq!(name("Alacritty"), "alacritty");
     assert_eq!(name("org.wezfurlong.wezterm"), "wezterm-gui");
     assert_eq!(name("kitty"), "kitty");
+    assert_eq!(name("org.kde.konsole"), "konsole");
+    assert_eq!(name("org.gnome.Ptyxis"), "ptyxis");
   }
 }
