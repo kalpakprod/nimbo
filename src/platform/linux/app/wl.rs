@@ -27,7 +27,6 @@ fns!(Wl {
 
 fns!(GdkWayland {
   fn gdk_wayland_display_get_wl_display(display: P) -> P;
-  fn g_main_context_is_owner(context: P) -> c_int;
 });
 
 /// `wl_interface`.
@@ -125,19 +124,17 @@ thread_local! {
 /// The client, made once on GTK's display: `None` off Wayland, before GTK runs, or off its main
 /// thread, where GTK's display is not to be used.
 pub(super) fn client() -> Option<&'static Client> {
-  if !super::running() || !main() {
+  if !main() {
     return None;
   }
 
   CLIENT.with_borrow_mut(|c| *c.get_or_insert_with(|| connect().map(|c| &*Box::leak(Box::new(c)))))
 }
 
-/// The thread runs GTK's loop (it owns GLib's default context), the only one that may use GTK's
-/// display.
+/// The thread runs GTK, the only one that may use GTK's display: also in the app's `start`,
+/// before its loop turns ([super::running], kept on that thread alone).
 pub(super) fn main() -> bool {
-  static GDK: OnceLock<Option<GdkWayland>> = OnceLock::new();
-  let g = GDK.get_or_init(|| GdkWayland::load(&lib()?)).as_ref();
-  g.is_some_and(|g| unsafe { (g.g_main_context_is_owner)(null_mut()) } != 0)
+  super::running()
 }
 
 fn connect() -> Option<Client> {
