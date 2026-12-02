@@ -298,10 +298,15 @@ pub fn restore(snapshot: Snapshot) -> bool {
 }
 
 /// Plain text as if copied, through data control where the compositor has it ([datactl]): GTK's
-/// own Wayland clipboard needs the keyboard focus there; false elsewhere.
+/// own Wayland clipboard needs the keyboard focus there; false elsewhere, and while the portal's
+/// session serves the clipboard. A copy starts no session: only a paste asks the desktop.
 pub fn write_text(text: &str) -> bool {
+  if !datactl::available() || remote::serving() {
+    return false;
+  }
+
   let types = TEXT.iter().map(|t| (t.to_string(), text.as_bytes().to_vec())).collect();
-  remote::clipboard().is_none() && datactl::available() && serve(types, None).is_some()
+  controlled(NEXT.replace(NEXT.get() + 1), types, None).is_some()
 }
 
 pub fn offer(text: &str, on_read: Option<OnRead>) -> Option<u64> {
@@ -379,15 +384,7 @@ fn serve(types: Vec<(String, Vec<u8>)>, on_read: Option<OnRead>) -> Option<u64> 
   }
 
   if datactl::available() {
-    let names: Vec<String> = types.iter().map(|t| t.0.clone()).collect();
-    // Set before it serves: a read comes only once the compositor has it.
-    SERVED.set(Some(Served { id, types, on_read }));
-    if !datactl::offer(&names) {
-      SERVED.set(None);
-      return None;
-    }
-
-    return Some(id);
+    return controlled(id, types, on_read);
   }
 
   let (s, _, c) = clip()?;
@@ -418,6 +415,19 @@ unsafe fn set(s: &Selection, out: P, bytes: &[u8]) {
     let target = (s.gtk_selection_data_get_target)(out);
     (s.gtk_selection_data_set)(out, target, 8, bytes.as_ptr(), len);
   }
+}
+
+/// Serves `types` as `id` through data control ([datactl]).
+fn controlled(id: u64, types: Types, on_read: Option<OnRead>) -> Option<u64> {
+  let names: Vec<String> = types.iter().map(|t| t.0.clone()).collect();
+  // Set before it serves: a read comes only once the compositor has it.
+  SERVED.set(Some(Served { id, types, on_read }));
+  if !datactl::offer(&names) {
+    SERVED.set(None);
+    return None;
+  }
+
+  Some(id)
 }
 
 /// `GtkClipboardGetFunc`: a reader wants target number `info` of what `data` (an id) serves.

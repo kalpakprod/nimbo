@@ -12,9 +12,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int};
-use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -209,8 +208,9 @@ unsafe extern "C" fn finished(_: P, _: P) {
 /// A reader wants type `kind` of the app's source, written to `fd` on a thread: the reader may be
 /// the app itself, reading on this thread once the pipe has more than it holds.
 unsafe extern "C" fn send(_: P, _: P, kind: *const c_char, fd: c_int) {
-  // SAFETY: the compositor's descriptor, closed once written.
-  let mut file = unsafe { File::from_raw_fd(fd) };
+  // SAFETY: the compositor's descriptor, closed once written; blocking, as XWayland's bridge
+  // makes it non-blocking and a write past the pipe's 64 KB would end short.
+  let mut file = remote::file(unsafe { OwnedFd::from_raw_fd(fd) }, false);
   let kind = unsafe { CStr::from_ptr(kind) }.to_string_lossy();
   if let Some(bytes) = paste::read(None, |_, t| t == kind) {
     std::thread::spawn(move || _ = file.write_all(&bytes));

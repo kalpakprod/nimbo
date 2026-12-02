@@ -137,6 +137,11 @@ pub(super) fn clipboard() -> Option<Rc<State>> {
   on.then(session).and_then(Result::ok).filter(|s| s.clipboard.get())
 }
 
+/// A session already runs with the clipboard: none is started.
+pub(super) fn serving() -> bool {
+  SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| s.clipboard.get()))
+}
+
 /// A session on a connection of its own, its signals followed from the start.
 fn start() -> Result<Rc<State>, String> {
   let (session, clipboard, restorable) = (RefCell::default(), Cell::default(), Cell::default());
