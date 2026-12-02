@@ -36,16 +36,15 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use keyboard_types::{Code, Modifiers};
-
 use super::super::dbus::{self, Gv, PORTAL, PORTAL_PATH as PATH, V, portal, request};
 use super::super::dl::fns;
-use super::super::{Fp, P, S, gtk, keys, lib};
+use super::super::keys::evdev;
+use super::super::{Fp, P, S, gtk, lib};
 use super::{paste, post};
 use crate::clipboard::Snapshot;
 use crate::keys::{Shortcut, strokes};
 use crate::paste::PORTAL_WAIT;
-use crate::{paths, platform};
+use crate::{Modifiers, paths, platform};
 
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
 const CLIPBOARD: &str = "org.freedesktop.portal.Clipboard";
@@ -136,6 +135,11 @@ fn close_unused() {
 pub(super) fn clipboard() -> Option<Rc<State>> {
   let on = super::wayland() && super::running();
   on.then(session).and_then(Result::ok).filter(|s| s.clipboard.get())
+}
+
+/// A session already runs with the clipboard: none is started.
+pub(super) fn serving() -> bool {
+  SESSION.with_borrow(|s| s.as_ref().is_some_and(|s| s.clipboard.get()))
 }
 
 /// A session on a connection of its own, its signals followed from the start.
@@ -245,11 +249,8 @@ pub(super) fn granted() -> bool {
   SESSION.with_borrow(Option::is_some) || saved
 }
 
-/// The file in the app's config folder that keeps the desktop's approval.
-pub(super) const TOKEN: &str = "remote-desktop.token";
-
 fn token_file() -> PathBuf {
-  paths::config_dir(super::info().id).join(TOKEN)
+  paths::config_dir(super::info().id).join(super::TOKEN)
 }
 
 // MARK: Keys
@@ -268,11 +269,6 @@ pub(super) fn post(k: Shortcut) -> Result<(), String> {
   }
 
   Ok(())
-}
-
-/// The evdev code of the key at `code`.
-pub(super) fn evdev(code: Code) -> Option<u32> {
-  (1..256).find(|&k| keys::code(k) == code)
 }
 
 /// The evdev code of the key that types keysym `sym` in the layout GDK has (its lowest group,
@@ -343,7 +339,7 @@ fn read(s: &State, kind: &str) -> Option<Vec<u8>> {
 }
 
 /// One turn of the main loop, or a short sleep when nothing was waiting.
-fn turn() {
+pub(super) fn turn() {
   NESTED.set(NESTED.get() + 1);
   let idle = unsafe { (gtk().g_main_context_iteration)(null_mut(), 0) } == 0;
   NESTED.set(NESTED.get() - 1);
@@ -357,7 +353,7 @@ unsafe extern "C" {
 }
 
 /// A transfer's descriptor as a file, `nonblock` or not, whichever way the portal gave it.
-fn file(fd: OwnedFd, nonblock: bool) -> File {
+pub(super) fn file(fd: OwnedFd, nonblock: bool) -> File {
   // `F_GETFL`, `F_SETFL` and `O_NONBLOCK`.
   let (get, set, flag) = (3, 4, 0o4000);
   let flags = unsafe { fcntl(fd.as_raw_fd(), get) } & !flag;
@@ -451,6 +447,7 @@ unsafe extern "C" fn on_transfer(_: P, _: S, _: S, _: S, _: S, args: P, data: P)
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::Code;
 
   /// The keys by evdev code (<linux/input-event-codes.h>), and a shortcut's presses: Ctrl+V is
   /// the left Ctrl around V (47 on the US layout).

@@ -1,31 +1,39 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
 //! The seams between an app and the world: events in, a scene out, with the clock, clipboard
-//! and waker injected, so one app runs the same in a window ([crate::platform]) and in the
+//! and waker injected, so one app runs the same in a window (`platform`) and in the
 //! headless harness ([crate::harness]).
 
 use std::time::{Duration, Instant};
 
 use crate::TitleBar;
-pub use crate::clipboard::{Clipboard, MemClipboard};
+use crate::alert::Alert;
+pub use crate::clipboard::Clipboard;
+use crate::date::DateFormat;
 pub use crate::event::{
   Appearance, ColorScheme, Event, Ime, MouseButton, Phase, WHEEL_LINE, Waker,
 };
 use crate::file_dialog::FileDialog;
 use crate::keys::{Binding, Command, Extent, KeyEvent, Move};
 use crate::scene::{Frame, Images, Point, Rect, Scene, Size};
+use crate::spell::Make;
 use crate::text::TextSystem;
 use crate::ui::{
-  Action, Click, Cursor, FocusDirection, FrameStats, Id, Role, Sys, TextInput, Ui, UiState,
-  drags_window,
+  Action, AutomaticDisclosureGroupStyle, BorderedButtonStyle, ButtonStyle, Click, Cursor,
+  DatePickerStyle, DefaultMenuStyle, DisclosureGroupStyle, DragOut, DrawnEditMenu, FocusDirection,
+  FrameStats, HelpStyle, Id, InsetListStyle, LinearSliderStyle, ListStyle, MenuPickerStyle,
+  MenuStyle, PickerStyle, Role, RoundedBorderTextFieldStyle, SliderStyle,
+  StepperFieldDatePickerStyle, SwitchToggleStyle, Sys, TextFieldStyle, TextInput, ToggleStyle,
+  TooltipHelpStyle, Ui, UiState, drags_window,
 };
+use crate::window::{Control, WindowControl, WindowState};
 
 /// An application: owns its state, reacts to events and draws the frame from it, as an element
 /// tree (`view`), by hand (`paint`), or both. A frame is built only when something changed.
 pub trait App {
   /// Handles one input event, after the runtime routed it through the last frame's tree:
   /// `cx` tells what is under the pointer and what was clicked ([Cx::clicked]). Keys, text and
-  /// commands come here when the focused element did not use them (see [crate::keys] for the
+  /// commands come here when the focused element did not use them (the crate's doc has the
   /// order). Returns true when the event was used, which redraws the frame; a key with Cmd that
   /// returns false goes on to the menu (Cmd-Q), an unused key on to text input.
   fn event(&mut self, cx: &mut Cx, ev: &Event) -> bool {
@@ -109,17 +117,42 @@ impl Clock {
 /// What `App::event` gets besides the event: the window, the clock, the clipboard and the
 /// pointer routed through the last frame's tree.
 pub struct Cx<'a> {
-  pub size: Size,
-  pub scale: f32,
-  pub mouse: Option<Point>,
-  pub now: Duration,
-  pub waker: &'a Waker,
+  pub(crate) size: Size,
+  pub(crate) scale: f32,
+  pub(crate) mouse: Option<Point>,
+  pub(crate) now: Duration,
+  pub(crate) waker: &'a Waker,
   quit: &'a mut bool,
   redraw: bool,
   ui: &'a mut UiState,
 }
 
 impl Cx<'_> {
+  /// The view's size in points.
+  pub fn size(&self) -> Size {
+    self.size
+  }
+
+  /// Pixels per point.
+  pub fn scale(&self) -> f32 {
+    self.scale
+  }
+
+  /// The pointer in points, `None` when it is outside the view.
+  pub fn mouse(&self) -> Option<Point> {
+    self.mouse
+  }
+
+  /// Time from the runtime's clock: real in a window, virtual in the harness.
+  pub fn now(&self) -> Duration {
+    self.now
+  }
+
+  /// Wakes the loop from another thread ([Waker]).
+  pub fn waker(&self) -> &Waker {
+    self.waker
+  }
+
   /// Ends the app (the loop stops, the window closes); the harness records it.
   pub fn quit(&mut self) {
     *self.quit = true;
@@ -178,6 +211,17 @@ impl Cx<'_> {
     self.ui.ask_size(Size::new(w, h), self.size);
   }
 
+  /// Hides the pointer until the mouse moves ([Ui::hide_pointer_until_mouse_moves]): an editor
+  /// that takes its keys here.
+  pub fn hide_pointer_until_mouse_moves(&mut self) {
+    self.ui.hide_pointer(false);
+  }
+
+  /// The window the app runs in ([Ui::window]).
+  pub fn window(&mut self) -> &mut WindowControl {
+    &mut self.ui.window
+  }
+
   /// Asks for a frame `dt` from now: a timer, which the app's view checks the time on.
   pub fn after(&mut self, dt: Duration) {
     let at = self.now + dt;
@@ -228,6 +272,13 @@ impl<A: App> Runtime<A> {
     let mut ui = UiState::default();
     ui.waker = waker.clone();
     ui.clipboard = clipboard;
+
+    styled_defaults(&mut ui);
+    // A window writes dates the user's way; the harness as ISO does, the same on every host.
+    if matches!(clock, Clock::Real(_)) {
+      ui.set_environment_default(DateFormat::system());
+    }
+
     Self {
       app,
       size,
@@ -270,9 +321,22 @@ impl<A: App> Runtime<A> {
     &mut *self.ui.clipboard
   }
 
-  /// The pointer's cursor: the pressed or hovered element's.
+  /// The pointer's cursor: the pressed or hovered element's, [Cursor::Hidden] while it is hidden
+  /// until the mouse moves.
   pub fn cursor(&self) -> Cursor {
     self.ui.cursor()
+  }
+
+  /// Whether the pointer was hidden until the mouse moves since the last call: macOS hands that
+  /// to AppKit (`setHiddenUntilMouseMoves`), which hides it outside the view too.
+  pub fn take_pointer_hidden(&mut self) -> bool {
+    std::mem::take(&mut self.ui.input.hid)
+  }
+
+  /// Whether a key typed into a text field hides the pointer until the mouse moves, as the OS's
+  /// setting says (Windows' "Hide pointer while typing"); on by default.
+  pub fn set_hide_pointer_while_typing(&mut self, on: bool) {
+    self.ui.input.typing_shows = !on;
   }
 
   pub fn quit_requested(&self) -> bool {
@@ -316,8 +380,8 @@ impl<A: App> Runtime<A> {
     self.ask(changed);
   }
 
-  pub fn titlebar(&self) -> Option<TitleBar> {
-    self.ui.titlebar
+  pub fn titlebar(&self) -> Option<&TitleBar> {
+    self.ui.titlebar.as_ref()
   }
 
   /// Whether the last frame built a toolbar ([Ui::toolbar]): under a title bar, the platform
@@ -332,10 +396,36 @@ impl<A: App> Runtime<A> {
     self.ui.file_dialog.take()
   }
 
+  /// The system alerts the app asked for ([crate::Alert::show]), each by its id, once: the
+  /// platform shows them over the window after an event or a frame and sends each answer as
+  /// [Event::Alert].
+  pub fn take_alerts(&mut self) -> Vec<(Id, Alert<usize>)> {
+    std::mem::take(&mut self.ui.alerts)
+  }
+
+  /// The drag out of the window a press began ([Ui::draggable]), once: the platform runs it
+  /// after the event, its image the element's rect of the last frame
+  /// ([crate::cpu::Renderer::snapshot_rect]).
+  pub fn take_drag(&mut self) -> Option<DragOut> {
+    self.ui.drag.take()
+  }
+
+  /// Whether the app asked for the system's emoji picker ([Ui::character_palette]) with a field
+  /// to type into focused, once: the platform shows it after an event or a frame.
+  pub fn take_character_palette(&mut self) -> bool {
+    std::mem::take(&mut self.ui.palette) && self.text_input().is_some()
+  }
+
   /// The platform shows context menus itself ([Ui::context_menu]): the view asks for them
   /// ([Runtime::take_context_menu]) instead of drawing them.
   pub fn set_native_menus(&mut self, on: bool) {
     self.ui.native_menus = on;
+  }
+
+  /// Text fields check their spelling with the checker `make` makes, the OS's, at the first that
+  /// checks ([Ui::spell_checking]); without it, as in the harness, with none.
+  pub fn set_spell_checker(&mut self, make: Make) {
+    self.ui.spell_os = Some(make);
   }
 
   /// The context menu the view asked for, once: its element, the point in the window and the
@@ -380,8 +470,13 @@ impl<A: App> Runtime<A> {
       return self.act(id, role, action);
     }
 
+    if let Event::Window(s) = ev {
+      return self.told(s);
+    }
+
     let keys = matches!(ev, Event::KeyDown(_) | Event::Text(_) | Event::Command(_) | Event::Ime(_));
-    let keys = keys || matches!(ev, Event::Modifier { .. } | Event::Menu { .. });
+    let keys =
+      keys || matches!(ev, Event::Modifier { .. } | Event::Menu { .. } | Event::Alert { .. });
     if keys {
       self.take_wake();
       self.fresh();
@@ -394,6 +489,11 @@ impl<A: App> Runtime<A> {
       // whether or not the element is there to take it.
       Event::Menu { on, .. } => {
         self.ui.close_menu(on);
+        self.deliver(on, ev.clone()) || self.app_event(&ev)
+      }
+      // A system alert's answer: the alert it is for, no longer up, then the app.
+      Event::Alert { on, .. } => {
+        self.ui.alerts_up.retain(|&id| id != on);
         self.deliver(on, ev.clone()) || self.app_event(&ev)
       }
       Event::Text(_) | Event::Command(_) | Event::Ime(_) | Event::Modifier { .. } => self.typed(ev),
@@ -418,6 +518,37 @@ impl<A: App> Runtime<A> {
     self.app_event(&Event::Appearance(a));
     self.redraw();
     true
+  }
+
+  /// The window's new state, as the OS tells it: the app hears of it and it redraws when the app
+  /// used it or the view read the state; nothing when it is the one told last.
+  fn told(&mut self, s: WindowState) -> bool {
+    if !self.ui.window.told(s) {
+      return false;
+    }
+
+    let used = self.app_event(&Event::Window(s)) | self.ui.window.read.get();
+    self.ask(used);
+    self.stale |= used;
+    used
+  }
+
+  /// Asks the window for `c` from outside it ([crate::Window]), as the app asks from inside
+  /// ([Ui::window]).
+  pub fn control(&mut self, c: Control) {
+    self.ui.window.ask(c);
+  }
+
+  /// What the app asked of its window since the last call ([Ui::window]), in order, for the
+  /// platform to do after an event or a frame, outside the runtime's borrow; a title shows in a
+  /// unified window's title bar as the platform reads it back ([Runtime::set_titlebar]).
+  pub fn take_controls(&mut self) -> Vec<Control> {
+    std::mem::take(&mut self.ui.window.asked)
+  }
+
+  /// The window as the OS last told it ([Event::Window]).
+  pub fn window_state(&self) -> WindowState {
+    self.ui.window.state
   }
 
   /// An action of assistive technology on `id`, through the input paths, so it runs what a
@@ -485,6 +616,15 @@ impl<A: App> Runtime<A> {
   /// may come after the pointer left (macOS momentum goes on to the view it started in).
   fn pointer(&mut self, ev: Event) -> bool {
     let ev = self.ui.secondary(ev);
+    // The pointer hidden until the mouse moves shows at a move (a window's move to where the
+    // pointer already is is none), a press or the pointer leaving.
+    let shows = match ev {
+      Event::MouseMove { pos, .. } => self.mouse != Some(pos),
+      Event::MouseDown { .. } | Event::MouseExit | Event::DragOver { .. } => true,
+      _ => false,
+    };
+
+    self.ui.input.hidden &= !shows;
     match ev {
       Event::MouseMove { pos, .. } | Event::MouseDown { pos, .. } | Event::MouseUp { pos, .. } => {
         self.mouse = Some(pos)
@@ -658,8 +798,9 @@ impl<A: App> Runtime<A> {
   pub fn frame(&mut self) -> bool {
     self.scene.clear();
     let (size, scale, now) = (self.size, self.scale, self.clock.now());
-    // The view asks again for the timers it still needs.
+    // The view asks again for the timers it still needs, and reads the window's state again.
     self.ui.due = None;
+    self.ui.window.read.set(false);
     if self.ui.after.is_some_and(|d| d <= now) {
       self.ui.after = None;
     }
@@ -731,9 +872,26 @@ impl<A: App> Runtime<A> {
   }
 }
 
+/// The window's looks, System Settings': what the core and the headless widgets don't name.
+fn styled_defaults(ui: &mut UiState) {
+  ui.set_environment_default::<&dyn ButtonStyle>(&BorderedButtonStyle);
+  ui.set_environment_default::<&dyn ToggleStyle>(&SwitchToggleStyle);
+  ui.set_environment_default::<&dyn DisclosureGroupStyle>(&AutomaticDisclosureGroupStyle);
+  ui.set_environment_default::<&dyn SliderStyle>(&LinearSliderStyle);
+  ui.set_environment_default::<&dyn TextFieldStyle>(&RoundedBorderTextFieldStyle);
+  ui.set_environment_default::<&dyn PickerStyle>(&MenuPickerStyle);
+  ui.set_environment_default::<&dyn ListStyle>(&InsetListStyle);
+  ui.set_environment_default::<&dyn MenuStyle>(&DefaultMenuStyle);
+  ui.set_environment_default::<&dyn HelpStyle>(&TooltipHelpStyle);
+  ui.set_environment_default::<&dyn DatePickerStyle>(&StepperFieldDatePickerStyle);
+  // The edit menu drawn where the platform shows none (the harness), in the window's menu style.
+  ui.set_environment_default(DrawnEditMenu(|ui, id, at, m| ui.drawn_context_menu(id, at, || m)));
+}
+
 /// Runs `app`'s view on `ui`, lending it the text system for [Ui::measure] and the images for
 /// [Ui::rgba_image] (moved in and back: an empty one holds its place, which allocates nothing);
-/// then shows the tooltips it asked for ([Ui::help]) and puts the theme's focus ring.
+/// then shows the tooltips it asked for ([Ui::help]), in the window's help style, and puts the
+/// theme's focus ring.
 fn run_view<'a, A: App>(
   app: &'a mut A,
   text: &mut TextSystem,
@@ -744,7 +902,9 @@ fn run_view<'a, A: App>(
   ui.text = Some(std::mem::replace(text, TextSystem::new(scale)));
   std::mem::swap(images, &mut ui.images);
   app.view(ui);
-  for (id, tip) in ui.take_tooltips() {
+  // Taken in every build: taking them gives assistive technology their descriptions.
+  let tips = ui.take_tooltips();
+  for (id, tip) in tips {
     ui.tooltip(id, &tip);
   }
 
@@ -760,12 +920,13 @@ fn run_view<'a, A: App>(
 mod tests {
   use std::sync::mpsc;
 
-  use keyboard_types::{Code, Modifiers};
-
   use super::*;
-  use crate::keys::{self, CMD, Key, Shortcut};
+  use crate::clipboard::MemClipboard;
+  use crate::harness::mac_titlebar;
+  use crate::keys::{CMD, Key, Shortcut};
   use crate::scene::Rect;
   use crate::ui::{Float, Kind, Style, TextStyle, Theme, Transition, grow, px};
+  use crate::{Code, Harness, Modifiers};
 
   #[derive(Default)]
   struct Probe {
@@ -780,7 +941,12 @@ mod tests {
       if let Event::KeyDown(k) = ev
         && k.is(Shortcut::char('c'))
       {
-        cx.clipboard().write("copied");
+        cx.clipboard().write("copied".into());
+      }
+      if let Event::KeyDown(k) = ev
+        && k.is(Shortcut::char('h'))
+      {
+        cx.hide_pointer_until_mouse_moves();
       }
       matches!(ev, Event::KeyDown { .. })
     }
@@ -957,6 +1123,40 @@ mod tests {
     }
   }
 
+  /// The app hides the pointer until the mouse moves: hidden whatever the OS's setting for
+  /// typing, handed to the platform once, shown again by a move elsewhere, a press or the
+  /// pointer leaving.
+  #[test]
+  fn a_hidden_pointer_shows_at_a_move_a_press_or_leaving() {
+    let mut rt = runtime();
+    let at = |x| Point::new(x, 10.0);
+    let mods = Modifiers::empty();
+    rt.event(Event::MouseMove { pos: at(10.0), mods });
+    rt.set_hide_pointer_while_typing(false);
+    let key = KeyEvent { key: Key::Char('h'), text: None, code: Code::KeyH, mods, repeat: false };
+    let hide = |rt: &mut Runtime<Probe>| {
+      rt.event(Event::KeyDown(key));
+      assert_eq!(rt.cursor(), Cursor::Hidden);
+    };
+
+    hide(&mut rt);
+    assert!(rt.take_pointer_hidden() && !rt.take_pointer_hidden(), "handed over once");
+    rt.event(Event::MouseMove { pos: at(10.0), mods });
+    assert_eq!(rt.cursor(), Cursor::Hidden, "a move to where it is");
+    rt.event(Event::MouseMove { pos: at(11.0), mods });
+    assert_eq!(rt.cursor(), Cursor::Arrow);
+
+    hide(&mut rt);
+    let (button, clicks) = (MouseButton::Left, 1);
+    rt.event(Event::MouseDown { pos: at(11.0), button, clicks, mods });
+    assert_eq!(rt.cursor(), Cursor::Arrow, "a press");
+    rt.event(Event::MouseUp { pos: at(11.0), button, mods });
+
+    hide(&mut rt);
+    rt.event(Event::MouseExit);
+    assert_eq!(rt.cursor(), Cursor::Arrow, "left");
+  }
+
   #[test]
   fn the_theme_follows_the_appearance_in_the_same_frame() {
     let mut h = crate::Harness::new(Themed::default(), Size::new(40.0, 40.0), 1.0);
@@ -966,7 +1166,7 @@ mod tests {
 
     // The OS turns light: the next frame is light, from the view up.
     assert!(h.event(Event::Appearance(Appearance::LIGHT)));
-    assert!(h.rt.needs_frame());
+    assert!(h.needs_frame());
     assert_eq!(ground(&mut h), px(Theme::PLATES_LIGHT.bg));
     assert_eq!(h.app().seen.last(), Some(&(ColorScheme::Light, Theme::PLATES_LIGHT.accent)));
 
@@ -1003,10 +1203,10 @@ mod tests {
     let mut h = crate::Harness::new(Lid::default(), Size::new(40.0, 40.0), 1.0);
     h.frame();
     assert!(h.event(Event::System(Change::Lid)));
-    assert!(h.rt.needs_frame());
+    assert!(h.needs_frame());
     h.frame();
     assert!(!h.event(Event::System(Change::AudioInputs)));
-    assert!(!h.rt.needs_frame());
+    assert!(!h.needs_frame());
     assert_eq!(h.app().0, 1);
   }
 
@@ -1034,6 +1234,63 @@ mod tests {
     }
   }
 
+  /// The window's state the OS tells reaches the app once per change, and redraws only a view
+  /// that read it.
+  #[test]
+  fn the_window_state_redraws_who_reads_it() {
+    /// A view that reads the window's state or not, and the states its app heard.
+    struct Reads(bool, usize);
+    impl App for Reads {
+      fn event(&mut self, _: &mut Cx, ev: &Event) -> bool {
+        self.1 += matches!(ev, Event::Window(_)) as usize;
+        false
+      }
+
+      fn view(&mut self, ui: &mut Ui) {
+        if self.0 {
+          ui.window().state();
+        }
+      }
+    }
+
+    for read in [false, true] {
+      let mut h = Harness::new(Reads(read, 0), Size::new(100.0, 100.0), 1.0);
+      h.frame();
+      let mut s = h.window().0;
+      s.position = Some(Point::new(5.0, 5.0));
+      assert_eq!((h.event(Event::Window(s)), h.needs_frame()), (read, read));
+      h.frame();
+      assert!(!h.event(Event::Window(s)), "a repeat");
+      assert_eq!((h.app().1, h.window().0.position), (1, s.position));
+    }
+  }
+
+  /// A title the app asks for, from the view or from outside it, shows in a unified window's
+  /// title bar as the platform reads it back.
+  #[test]
+  fn a_title_reaches_the_title_bar() {
+    /// A view that asks for its title, unless it is empty.
+    struct Titled(&'static str);
+    impl App for Titled {
+      fn view(&mut self, ui: &mut Ui) {
+        if !self.0.is_empty() {
+          ui.window().set_title(self.0);
+        }
+      }
+    }
+
+    let mut h = Harness::new(Titled("Notes"), Size::new(200.0, 100.0), 1.0);
+    h.set_titlebar(Some(mac_titlebar("", false)));
+    h.frame();
+    let title = |h: &Harness<Titled>| h.rt.titlebar().map(|b| b.title.clone());
+    assert_eq!((h.window().1, title(&h)), ("Notes", Some("Notes".into())));
+
+    h.app_mut().0 = "";
+    h.rt.control(Control::Title("Drafts".into()));
+    h.frame();
+    assert_eq!(title(&h).as_deref(), Some("Drafts"));
+  }
+
   #[test]
   fn the_app_asks_for_its_window_size() {
     /// A window whose height follows a page, as a preferences window's does.
@@ -1050,7 +1307,7 @@ mod tests {
 
     // Another page: the frame is built at the new size.
     h.app_mut().0 = 60.0;
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     assert_eq!(h.rt.size, Size::new(100.0, 60.0));
     assert_eq!(h.rt.ui.last.nodes[1].rect.h, 60.0);
@@ -1105,14 +1362,14 @@ mod tests {
 
     // More than the most: the rest scrolls.
     h.app_mut().rows = 30;
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     let list = h.rt.ui.last.get(crate::Id::of("list")).unwrap();
     assert_eq!((h.rt.size, list.rect.h, list.content[1]), (Size::new(200.0, 500.0), 460.0, 900.0));
 
     // Nothing in it: the least.
     h.app_mut().rows = 0;
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     assert_eq!(h.rt.size, Size::new(200.0, 50.0));
   }
@@ -1140,11 +1397,11 @@ mod tests {
     );
 
     // Built again: kept; not built: dropped.
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     assert_eq!(h.rt.images.size(images[0]), Some((2, 2)));
     h.app_mut().0 = 0;
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     assert_eq!((h.rt.images.size(images[0]), h.rt.ui.pictures.len()), (None, 0));
   }
@@ -1177,11 +1434,11 @@ mod tests {
     let kept = h.cpu.image_pixels(images[0]).unwrap();
     assert!(std::sync::Arc::ptr_eq(kept, &h.app().0[0].px));
 
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     assert_eq!(h.rt.ui.pictures.len(), 2);
     h.app_mut().0.clear();
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     assert_eq!((h.rt.images.size(images[0]), h.rt.ui.pictures.len()), (None, 0));
   }
@@ -1367,14 +1624,14 @@ mod tests {
     item_takes: bool,
   }
 
-  const ITEM_KEYS: &[Binding] = &[keys::bind(Shortcut::char('z').cmd(), Command::Undo)];
+  const ITEM_KEYS: &[Binding] = &[Binding::new(Shortcut::char('z').cmd(), Command::Undo)];
   const PANEL_KEYS: &[Binding] = &[
-    keys::bind(Shortcut::char('z').cmd(), Command::Action("panel undo")),
-    keys::bind(Shortcut::char('p').cmd(), Command::Action("panel")),
+    Binding::new(Shortcut::char('z').cmd(), Command::Action("panel undo")),
+    Binding::new(Shortcut::char('p').cmd(), Command::Action("panel")),
   ];
   const APP_KEYS: &[Binding] = &[
-    keys::bind(Shortcut::char('p').cmd(), Command::Action("app")),
-    keys::bind(Shortcut::char('n').cmd(), Command::Action("new")),
+    Binding::new(Shortcut::char('p').cmd(), Command::Action("app")),
+    Binding::new(Shortcut::char('n').cmd(), Command::Action("new")),
   ];
 
   impl App for Keyed {

@@ -2,7 +2,8 @@
 
 //! The app's icon in the menu bar or the tray, with a menu the app describes ([Menu]) and
 //! rebuilds when it changes or as it opens ([Tray::on_open]) and closes ([Tray::on_close]). A click
-//! on an item comes to [Tray::on_item] by the item's id. Main thread only, while [crate::app] runs.
+//! on an item comes to [Tray::on_item] by the item's id. Main thread only, while [crate::app()]
+//! runs.
 //!
 //! | | macOS | Windows | Linux |
 //! |---|---|---|---|
@@ -10,34 +11,40 @@
 //! | title | the NSStatusItem's | none | `XAyatanaLabel`, where the panel shows it |
 //! | menu | NSMenu | `TrackPopupMenu` | `com.canonical.dbusmenu` |
 //! | opens on | a click | a left or right click | as the panel shows menus (KDE: a click) |
+//! | [Tray::on_click] | a left click, the item's frame | `NIN_SELECT`, `Shell_NotifyIconGetRect` | `Activate(x, y)`, its point (GNOME: a double click) |
 //!
 //! A Linux panel shows the item only with a StatusNotifierItem host: KDE Plasma, Xfce, LXQt,
 //! Cinnamon and MATE have one, GNOME only with the AppIndicator extension (Ubuntu ships it on).
 //! [available] says whether the session has one; the tray waits for one that starts later.
-//! [Item::button] fits a long name (a device, a file) to an item.
+//! [crate::Item::button] fits a long name (a device, a file) to an item.
 
 #[cfg(any(test, not(target_os = "macos")))]
 mod icon;
+pub(crate) mod window;
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 
-pub use crate::menu::{Item, LABEL, Menu};
+use crate::geom::Rect;
+pub use crate::menu::LABEL;
 use crate::platform::tray as imp;
-use crate::{Main, svg};
+#[cfg(doc)]
+use crate::{Config, Window};
+use crate::{Error, Main, Menu, svg};
 
 /// The icon, a template: only its alpha counts, and the OS's colour fills it (macOS tints it
 /// for the menu bar and the highlight; Windows fills it white on a dark taskbar, black on a light
 /// one; a Linux panel with its text colour).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum TrayIcon {
   /// Straight (not premultiplied) RGBA, rows top-down, `scale` pixels per point (2 for an image
   /// drawn for Retina): 36 × 36 at 2 fills the menu bar's 18 pt.
   Rgba { w: u32, h: u32, scale: f32, px: Vec<u8> },
   /// SVG path data in a `size` × `size` view box, filled (non-zero, or even-odd), drawn at the
-  /// size the OS shows it, so crisp at every scale. Arcs and curves are flattened
-  /// ([crate::svg::flatten]).
+  /// size the OS shows it, so crisp at every scale: SVG's whole path syntax, arcs and curves
+  /// flattened into pieces of about 2 pixels.
   Path { size: f32, d: String, even_odd: bool },
 }
 
@@ -47,9 +54,11 @@ impl TrayIcon {
     Self::Path { size, d: d.into(), even_odd: false }
   }
 
-  /// An icon file: an SVG of `<path>`s in a square view box ([crate::svg::document] says what
-  /// it reads), drawn as [TrayIcon::Path].
-  pub fn from_svg(svg: &str) -> Result<Self, String> {
+  /// An icon file, drawn as [TrayIcon::Path]: a square `viewBox` from `0 0` and `<path>`s filled
+  /// by one rule (`fill-rule="evenodd"` on each or on a group around them, or none) that don't
+  /// overlap; groups, titles and comments are passed over. Any other element, a `transform` or
+  /// `style`, an unfilled path or data that doesn't parse is an [Error::Invalid].
+  pub fn from_svg(svg: &str) -> Result<Self, Error> {
     let (size, d, even_odd) = svg::document(svg)?;
     Ok(Self::Path { size, d, even_odd })
   }
@@ -85,6 +94,7 @@ impl TrayIcon {
 
 type OnMenu = Box<dyn FnMut(&mut Main, &imp::Tray)>;
 type OnItem = Box<dyn FnMut(&mut Main, &imp::Tray, usize)>;
+type OnClick = Box<dyn FnMut(&mut Main, &imp::Tray, Rect)>;
 /// A menu's actions by number ([Menu::tagged]), of the app's type.
 type Actions = Option<Box<dyn Any>>;
 
@@ -105,6 +115,7 @@ pub(crate) struct State {
   on_open: RefCell<Option<OnMenu>>,
   on_close: RefCell<Option<OnMenu>>,
   on_item: RefCell<Option<OnItem>>,
+  on_click: RefCell<Option<OnClick>>,
   open: Cell<bool>,
   shown: RefCell<Option<Menu<usize>>>,
   built: RefCell<Actions>,
@@ -149,6 +160,22 @@ impl State {
       f(&mut Main::here(), tray, n);
       self.on_item.borrow_mut().get_or_insert(f);
     }
+  }
+
+  /// A left click goes to the app ([Tray::on_click]), not to the menu.
+  pub fn clicks(&self) -> bool {
+    self.on_click.borrow().is_some()
+  }
+
+  /// A left click on the icon at `frame`: the tray windows close, and the app's [Tray::on_click]
+  /// runs unless one of this tray's was open ([window::clicked]).
+  pub fn clicked(&self, tray: &imp::Tray, frame: Rect) {
+    window::clicked(self as *const State as usize, || {
+      if let Some(mut f) = self.on_click.take() {
+        f(&mut Main::here(), tray, frame);
+        self.on_click.borrow_mut().get_or_insert(f);
+      }
+    });
   }
 
   pub fn set_open(&self, open: bool) {
@@ -232,9 +259,9 @@ impl<A: Clone + PartialEq + 'static> Tray<A> {
   }
 
   /// Replaces the menu, also while it opens ([Tray::on_open]). While it is open, one of the same
-  /// items but for labels, checks and enabled states ([Item]) changes it in place on macOS, its
-  /// submenus staying open (a countdown in it); any other waits until it closes (the last one set
-  /// wins): rebuilt, an open menu would close its submenus.
+  /// items but for labels, checks and enabled states ([crate::Item]) changes it in place on macOS,
+  /// its submenus staying open (a countdown in it); any other waits until it closes (the last one
+  /// set wins): rebuilt, an open menu would close its submenus.
   pub fn set_menu(&self, menu: &Menu<A>) {
     let (menu, actions) = menu.tagged();
     let state = self.0.state();
@@ -262,6 +289,27 @@ impl<A: Clone + PartialEq + 'static> Tray<A> {
     *self.0.state().on_close.borrow_mut() = Some(Box::new(run));
   }
 
+  /// `f` runs on a left click on the icon instead of the menu, with the icon's frame
+  /// ([Tray::frame]): the place for a window at the icon ([Config::tray_window]), as SwiftUI's
+  /// `MenuBarExtra` with `.window` style. A right click (Control-click too on macOS) still opens
+  /// the menu; a click while this tray's window shows closes it, `f` not running. Set it as the
+  /// tray is made: a Linux panel reads whether a click opens the menu as the item shows. GNOME's
+  /// AppIndicator opens the menu on a click whatever the item says, and calls `f` on a double one.
+  pub fn on_click(&self, mut f: impl FnMut(&mut Main, &Tray<A>, Rect) + 'static) {
+    let run = move |main: &mut Main, tray: &imp::Tray, frame: Rect| {
+      f(main, &Tray(tray.clone(), PhantomData), frame)
+    };
+    *self.0.state().on_click.borrow_mut() = Some(Box::new(run));
+    self.0.clicks();
+  }
+
+  /// The icon's frame in screen points (y down from the main screen's top-left corner), as
+  /// [Tray::on_click] gives it: macOS the status item's, Windows the notification icon's (in the
+  /// overflow while hidden there), Linux the point of the last click, the panel's only word.
+  pub fn frame(&self) -> Option<Rect> {
+    self.0.frame()
+  }
+
   /// `f` runs with the action of the item chosen as the menu closes: a menu it sets waits for
   /// the menu to close, as one set while it is open.
   pub fn on_item(&self, mut f: impl FnMut(&mut Main, &Tray<A>, A) + 'static) {
@@ -278,14 +326,16 @@ impl<A: Clone + PartialEq + 'static> Tray<A> {
   }
 }
 
-/// Whether the OS shows a tray icon now: `Err` with the reason when it doesn't (Linux: no
-/// StatusNotifierItem host on the session bus). A [Tray] made anyway shows once a host starts.
-pub fn available() -> Result<(), String> {
-  imp::available()
+/// Whether the OS shows a tray icon now: [Error::Unsupported] with the reason when it doesn't
+/// (Linux: no StatusNotifierItem host on the session bus). A [Tray] made anyway shows once a
+/// host starts.
+pub fn available() -> Result<(), Error> {
+  imp::available().map_err(Error::Unsupported)
 }
 
-/// For the tray scenario (`tests/tray.rs`): a tray with nothing on screen, the menu as the OS
-/// got it, and its items chosen without opening it.
+/// For the tray scenario (`tests/tray/detached.rs`): a tray with nothing on screen, the menu
+/// as the OS got it, and its items chosen without opening it. Hidden, and only with the harness:
+/// a test's hook, not an app's.
 #[doc(hidden)]
 impl<A: Clone + PartialEq + 'static> Tray<A> {
   pub fn detached(icon: TrayIcon, tooltip: &str) -> Self {
@@ -293,7 +343,8 @@ impl<A: Clone + PartialEq + 'static> Tray<A> {
   }
 
   /// The icon as `icon <w>x<h>` and what else the OS keeps of it, then each item as
-  /// `label|key|on or off|enabled or disabled` (`-` a separator), a submenu's items indented.
+  /// `label|key|on or off|enabled or disabled`, `|icon <w>x<h>` after when it has one (`-` a
+  /// separator), a submenu's items indented.
   pub fn describe(&self) -> Vec<String> {
     self.0.describe()
   }
@@ -308,6 +359,11 @@ impl<A: Clone + PartialEq + 'static> Tray<A> {
     self.0.closing();
   }
 
+  /// Does what the OS does on a left click on the icon (at `frame`).
+  pub fn click(&self, frame: Rect) {
+    self.0.state().clicked(&self.0, frame);
+  }
+
   /// Chooses the item at `path` (indices into the menu, then its submenus).
   pub fn choose(&self, path: &[usize]) {
     self.0.choose(path);
@@ -317,6 +373,7 @@ impl<A: Clone + PartialEq + 'static> Tray<A> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::Item;
 
   /// An SVG file's ring of two paths fills even-odd, as the file draws it.
   #[test]

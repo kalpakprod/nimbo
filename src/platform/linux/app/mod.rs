@@ -1,17 +1,21 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
 //! What an app needs on Linux besides its windows: GTK's loop with no window and windows on demand
-//! ([shell]), a StatusNotifierItem with its menu ([tray]), hotkeys through X11's grab ([grab]) or
-//! the GlobalShortcuts portal on Wayland ([hotkey]), a window's context menus ([gtk_menu]), an XDG
-//! autostart entry ([autostart]) and launcher entry ([desktop]), links and files opened ([open]),
-//! shortcuts posted to the app in focus ([post]) and where the user types on X11 ([focus]), and the
-//! clipboard for a paste ([paste]), both through the RemoteDesktop portal on Wayland ([remote]),
-//! the keys through the compositor's virtual keyboard where it has one ([vkbd]);
-//! the tray, the portals and the file manager speak D-Bus through GIO ([super::dbus]); what an
-//! uninstall removes ([uninstall]); the lid and the audio inputs' changes ([hardware]).
+//! ([shell]), each window's menu bar ([bar]), a StatusNotifierItem with its menu ([tray]), hotkeys
+//! through X11's grab ([grab]) or the GlobalShortcuts portal on Wayland ([hotkey]), a window's
+//! context menus ([gtk_menu]), an XDG autostart entry ([autostart]) and launcher entry ([desktop]),
+//! links and files opened ([open]), shortcuts posted to the app in focus ([post]) and where the
+//! user types on X11 ([focus]), and the clipboard for a paste ([paste]), both through the
+//! RemoteDesktop portal on Wayland ([remote]), the keys through the compositor's virtual keyboard
+//! where it has one ([vkbd]); the tray, the portals and the file manager speak D-Bus through GIO
+//! ([super::dbus]); what an uninstall removes ([uninstall]); secrets in the Secret Service
+//! ([keychain]); the lid and the audio inputs' changes ([hardware]), with the session's sleep and
+//! lock ([session]) and the network ([network]); the OS's name and version from its `os-release`
+//! ([os_version]).
 
 pub mod activity;
 pub mod autostart;
+pub(super) mod bar;
 mod datactl;
 pub mod desktop;
 pub mod focus;
@@ -20,12 +24,16 @@ pub(super) mod gtk_menu;
 pub mod hardware;
 pub mod hotkey;
 pub mod input_source;
+pub mod keychain;
 mod menu;
+mod network;
 pub mod open;
 pub mod paste;
 pub mod post;
 mod remote;
+mod session;
 pub mod shell;
+pub mod spell;
 mod toplevel;
 pub mod tray;
 pub mod uninstall;
@@ -40,7 +48,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::dl::{Lib, fns};
 use super::{Fp, P};
-use crate::info::{AppInfo, Presence};
+use crate::info::AppInfo;
+use crate::platform::OsVersion;
 
 // Xlib, for posted keys, the hotkey's grab and the active window on X11.
 fns!(#[expect(non_snake_case, reason = "Xlib's names")] X11 {
@@ -91,6 +100,52 @@ fn x11() -> Option<&'static X11> {
   X11.get_or_init(|| X11::load(&Lib::open(&[c"libX11.so.6"])?)).as_ref()
 }
 
+/// Where the OS names itself, the first that is there
+/// (<https://www.freedesktop.org/software/systemd/man/latest/os-release.html>, as of 2026-11): the
+/// host's in a Flatpak or a container, then the system's.
+const OS_RELEASE: [&str; 3] = ["/run/host/os-release", "/etc/os-release", "/usr/lib/os-release"];
+
+/// The OS's name, version and the two as the user reads them ([crate::os]): `NAME`,
+/// `VERSION_ID` and `PRETTY_NAME` of its `os-release`, "Linux" without them.
+pub fn os_version() -> OsVersion {
+  let text = OS_RELEASE.iter().find_map(|p| std::fs::read_to_string(p).ok());
+  os_release(&text.unwrap_or_default())
+}
+
+/// [os_version] from an `os-release`: `KEY=value` lines, the value in single or double quotes or
+/// none, `\` escaping the next character; a comment or another line skipped, the last of a key
+/// wins.
+fn os_release(text: &str) -> OsVersion {
+  let value = |key: &str| {
+    let mut found = None;
+    for line in text.lines() {
+      let Some(v) = line.trim().strip_prefix(key).and_then(|v| v.strip_prefix('=')) else {
+        continue;
+      };
+      let quoted = ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q));
+      let (mut out, mut chars) = (String::new(), quoted.unwrap_or(v).chars());
+      while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+      }
+
+      found = Some(out).filter(|s| !s.is_empty());
+    }
+
+    found
+  };
+
+  let name = value("NAME").unwrap_or_else(|| "Linux".into());
+  let version = value("VERSION_ID");
+  let pretty = value("PRETTY_NAME").unwrap_or_else(|| match &version {
+    Some(v) => format!("{name} {v}"),
+    None => name.clone(),
+  });
+  OsVersion { name, version, pretty }
+}
+
+/// The file in the app's config folder that keeps the RemoteDesktop portal's approval ([remote]).
+const TOKEN: &str = "remote-desktop.token";
+
 thread_local! {
   /// The app running, which [shell::run] sets.
   static INFO: Cell<Option<AppInfo>> = const { Cell::new(None) };
@@ -98,7 +153,7 @@ thread_local! {
 
 /// The app running ([crate::app]'s info); outside it, one named after the executable.
 fn info() -> AppInfo {
-  INFO.get().unwrap_or(AppInfo { id: "nimbo", name: "nimbo", presence: Presence::Regular })
+  INFO.get().unwrap_or(AppInfo::new("nimbo", "nimbo"))
 }
 
 /// The app runs and this is its thread, GTK's ([shell::run], from before `start` to after its
@@ -142,4 +197,29 @@ fn trap<R>(x: &X11, d: P, f: impl FnOnce() -> R) -> (R, u8) {
   }
 
   (out, CODE.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Ubuntu's file, quoted and escaped values, a rolling one with no version, and none at all.
+  #[test]
+  fn the_os_from_its_os_release() {
+    let ubuntu = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\n\
+      VERSION=\"26.04 LTS (Resolute Raccoon)\"\nID=ubuntu\n";
+    let read = os_release;
+    let own = |n: &str, v: Option<&str>, p: &str| OsVersion {
+      name: n.into(),
+      version: v.map(String::from),
+      pretty: p.into(),
+    };
+    assert_eq!(read(ubuntu), own("Ubuntu", Some("26.04"), "Ubuntu 26.04 LTS"));
+    let arch = "NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\nBUILD_ID=rolling\n";
+    assert_eq!(read(arch), own("Arch Linux", None, "Arch Linux"));
+    let odd = "# a comment\nNAME='My \\\"OS\\\"'\nVERSION_ID=1.2\nNAMES=x\n";
+    assert_eq!(read(odd), own("My \"OS\"", Some("1.2"), "My \"OS\" 1.2"));
+    assert_eq!(read(""), own("Linux", None, "Linux"));
+    assert!(!os_version().name.is_empty());
+  }
 }

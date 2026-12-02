@@ -5,12 +5,16 @@
 //! out of the taskbar) that runs posted work ([post]: a message carrying the boxed closure, or a
 //! timer for a delay), takes the tray's callbacks and the broadcasts only top-level windows get:
 //! the session ending (`WM_ENDSESSION`, which runs the quit hook and exits), `TaskbarCreated`
-//! (Explorer restarted: the tray icons are added again) and colour changes (the icons retinted);
-//! and the lid's power setting while it is watched ([hardware]). Modal loops (a menu, a live
+//! (Explorer restarted: the tray icons are added again) and colour changes (the icons retinted,
+//! the menus' mode refreshed: [settings::menus_follow]);
+//! the lid's power setting while it is watched ([hardware]), sleep and wake, and the session's
+//! lock once it is watched ([session]). Modal loops (a menu, a live
 //! resize) dispatch its messages too, so posts run under them.
 //!
-//! Windows has no Dock: the taskbar shows the windows only, so [set_presence] changes nothing; a
-//! second launch starts a second process (the reopen hook never runs yet).
+//! Windows has no Dock: the taskbar shows the windows only, so [set_presence] changes nothing, a
+//! request for attention flashes the windows' buttons ([request_attention]) and the count on the
+//! app's icon goes on each window's button ([set_badge]); a second launch starts a second process
+//! (the reopen hook never runs yet).
 
 use std::any::TypeId;
 use std::cell::RefCell;
@@ -27,11 +31,16 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::super::{Timer, create, run_loop, settings, show_overlay, wide, with_window};
-use super::{hardware, host, paste, tray};
+pub use super::super::alert::alert;
+pub use super::super::settings::set_color_scheme;
+use super::super::{Timer, create, panel, run_loop, settings, show_overlay, wide, with_window};
+use super::{badge, bar, hardware, host, paste, session, tray};
 use crate::app::{App, Event};
 use crate::commands::Bar;
-use crate::shell::{AppInfo, Main, OnChosen, Presence};
+use crate::platform::attention;
+use crate::shell::{AppInfo, Main, Presence, UserAttentionType};
+use crate::tray::window;
+use crate::window::{Control, WindowState};
 use crate::{Config, shell};
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -43,6 +52,8 @@ pub(super) const WM_TRAY: u32 = WM_APP + 3;
 
 #[derive(Default)]
 struct Shell {
+  /// The app's name, for the menu bar.
+  name: &'static str,
   /// The windows by id.
   windows: Vec<(u64, HWND)>,
   next: u64,
@@ -73,7 +84,8 @@ pub fn is_main() -> bool {
 pub fn run(info: &AppInfo, start: impl FnOnce(&mut Main)) {
   MAIN.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
   unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-  shell(|s| *s = Shell::default());
+  shell(|s| *s = Shell { name: info.name, ..Shell::default() });
+  settings::menus_follow();
   let hwnd = make_host(info.name);
   super::HOST.store(hwnd as isize, Ordering::Release);
 
@@ -128,6 +140,8 @@ fn make_host(name: &str) -> HWND {
     )
   };
   assert!(!hwnd.is_null(), "nimbo: CreateWindowExW failed for the app's window");
+  // It owns the tray's menu.
+  settings::allow_dark(hwnd);
   hwnd
 }
 
@@ -146,18 +160,62 @@ pub fn quit() {
 /// Windows has no Dock: the taskbar follows the windows (see the module docs).
 pub fn set_presence(_: Presence) {}
 
-/// No menu bar: the windows bind the commands' keys ([crate::App::keymap]).
-pub fn set_commands(_: &dyn Fn(&str) -> Bar, _: OnChosen) {}
+/// The windows' taskbar buttons flash ([flash]); `None` while a window of the app's is in front,
+/// or with none to flash.
+pub fn request_attention(kind: UserAttentionType) -> Option<i64> {
+  let mut pid = 0;
+  unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+  if pid == std::process::id() || shell(|s| s.windows.is_empty()) {
+    return None;
+  }
+
+  Some(attention::request(kind, flash))
+}
+
+pub fn cancel_attention_request(id: i64) {
+  attention::cancel(id, flash);
+}
+
+/// What the requests open show on every window's taskbar button: it flashes until the window
+/// comes to the front, only a few times for an informational request, and is lit after. None
+/// stops it, flashing again first: Windows 11 leaves a button lit once its flashes ended, which
+/// `FLASHW_STOP` alone keeps. Overlays have no button.
+fn flash(kind: Option<UserAttentionType>) {
+  let steps: &[(u32, u32)] = match kind {
+    Some(UserAttentionType::Critical) => &[(FLASHW_TRAY | FLASHW_TIMERNOFG, 0)],
+    Some(UserAttentionType::Informational) => &[(FLASHW_TRAY | FLASHW_TIMERNOFG, 3)],
+    None => &[(FLASHW_TRAY | FLASHW_TIMERNOFG, 0), (FLASHW_STOP, 0)],
+  };
+
+  for hwnd in shell(|s| s.windows.iter().map(|w| w.1).collect::<Vec<_>>()) {
+    for &(flags, count) in steps {
+      let size = size_of::<FLASHWINFO>() as u32;
+      let info = FLASHWINFO { cbSize: size, hwnd, dwFlags: flags, uCount: count, dwTimeout: 0 };
+      unsafe { FlashWindowEx(&info) };
+    }
+  }
+}
+
+/// The count on every window's taskbar button ([badge]); a window opened later gets it as the
+/// taskbar makes its button.
+pub fn set_badge(count: Option<u32>) {
+  let hwnds: Vec<HWND> = shell(|s| s.windows.iter().map(|w| w.1).collect());
+  badge::set(count, &hwnds);
+}
+
+/// The app's menu bar from `make` for its name, on each window with a title bar ([bar]).
+pub fn set_commands(make: &dyn Fn(&str) -> Bar) {
+  let (name, windows): (_, Vec<_>) = shell(|s| (s.name, s.windows.iter().map(|w| w.1).collect()));
+  bar::set(make(name), &windows);
+}
+
+/// The app's name.
+pub(super) fn name() -> &'static str {
+  shell(|s| s.name)
+}
 
 pub fn terminating() -> bool {
   shell(|s| s.terminating)
-}
-
-/// A message box of its own, topmost, with the system's warning sound and icon.
-pub fn alert(title: &str, message: &str) {
-  let (title, message) = (wide(title), wide(message));
-  let style = MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND;
-  unsafe { MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), style) };
 }
 
 /// Runs `f` on the main thread after `delay`: a message to the shell's window, which schedules a
@@ -187,7 +245,8 @@ fn later(delay: Duration, f: Job) {
   unsafe { SetTimer(host(), id, ms, None) };
 }
 
-/// The shell's window: posted work, delays, the tray, the session's end, colour changes.
+/// The shell's window: posted work, delays, the tray, the app coming to the front, power and the
+/// session, colour changes.
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
   match msg {
     WM_POST => {
@@ -221,6 +280,16 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
       1
     }
 
+    WM_POWERBROADCAST => {
+      session::power(wp as u32);
+      1
+    }
+
+    WM_WTSSESSION_CHANGE => {
+      session::session(wp as u32);
+      0
+    }
+
     WM_RENDERFORMAT | WM_RENDERALLFORMATS => {
       paste::render(hwnd, msg == WM_RENDERALLFORMATS);
       0
@@ -228,6 +297,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
     WM_DESTROYCLIPBOARD => {
       paste::destroyed();
+      0
+    }
+
+    // Sent to every top-level window of the app as it comes to the front: the requests end, their
+    // flashing with them (the system's own).
+    WM_ACTIVATEAPP if wp != 0 => {
+      attention::activated(|_| {});
       0
     }
 
@@ -246,6 +322,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
     m if settings::changed(m, lp) => {
       tray::retint();
+      settings::menus_follow();
       unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
@@ -258,12 +335,17 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// Opens a window running `app` (an app of type `ty`), in front unless `cfg.hidden`.
 pub fn open(cfg: &Config, app: Box<dyn App>, ty: TypeId) -> u64 {
   let hwnd = create(cfg, app);
+  bar::attach(hwnd);
   let id = shell(|s| {
     s.next += 1;
     s.windows.push((s.next, hwnd));
     s.next
   });
   shell::opened(id, ty);
+  if cfg.tray.is_some() {
+    window::opened(id);
+  }
+
   if !cfg.hidden {
     front(id);
   }
@@ -275,12 +357,21 @@ fn hwnd(id: u64) -> Option<HWND> {
   shell(|s| s.windows.iter().find(|w| w.0 == id).map(|w| w.1))
 }
 
+/// The id of window `hwnd`.
+pub(in super::super) fn id(hwnd: HWND) -> Option<u64> {
+  shell(|s| s.windows.iter().find(|w| w.1 == hwnd).map(|w| w.0))
+}
+
 /// Shows the window, restored if minimized, and asks for the foreground (which Windows grants
 /// when the app has it or the user just used it: a tray menu, not a hotkey from the background).
 pub fn front(id: u64) {
   let Some(hwnd) = hwnd(id) else { return };
   if let Some(anchor) = with_window(hwnd, |w| w.overlay).flatten() {
     return show_overlay(hwnd, anchor);
+  }
+
+  if with_window(hwnd, |w| w.tray.is_some()) == Some(true) {
+    return panel::show(hwnd);
   }
 
   let show = if unsafe { IsIconic(hwnd) } != 0 { SW_RESTORE } else { SW_SHOW };
@@ -325,6 +416,24 @@ pub fn send(id: u64, ev: Event) -> Option<bool> {
     w.sync_modal();
     used
   })
+}
+
+/// Asks window `id` for `c` as its app would ([crate::Runtime::control]), done at once; while it
+/// is busy up the stack, tried again a moment later from the loop.
+pub fn control(id: u64, c: Control) {
+  let Some(hwnd) = hwnd(id) else { return };
+  let mut c = Some(c);
+  with_window(hwnd, |w| c.take().map(|c| w.rt.control(c)));
+  match c {
+    Some(c) => post(Duration::from_millis(16), Box::new(move || control(id, c))),
+    None => _ = super::super::control::apply(hwnd),
+  }
+}
+
+/// Window `id` as the OS last told its app ([crate::WindowControl::state]); `None` while it is
+/// busy up the stack or gone.
+pub fn state(id: u64) -> Option<WindowState> {
+  with_window(hwnd(id)?, |w| w.rt.window_state())
 }
 
 /// Runs `f` on window `id`'s app if it is not busy, then redraws the window.

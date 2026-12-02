@@ -16,12 +16,12 @@ use std::ffi::{CStr, c_char, c_int, c_uint};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
-use keyboard_types::Modifiers;
-
+use super::app::bar;
 use super::dl::fns;
 use super::{
   CURRENT, Fp, P, TRUE, Win, as_window, busy, connect, gtk, keys, lib, point, window_busy, with,
 };
+use crate::Modifiers;
 use crate::app::{Event, Ime, MouseButton, Phase, WHEEL_LINE};
 use crate::keys::{Os, printable};
 use crate::scene::{Point, Rect};
@@ -556,7 +556,7 @@ impl Win {
 
   /// Another client took the pointer while buttons were held: the press ends without a click,
   /// the buttons go up, and the pointer exits if it was out.
-  fn let_go(&mut self) {
+  pub(super) fn let_go(&mut self) {
     let (pos, mods) = (self.input.mouse, self.input.mods);
     let held = std::mem::take(&mut self.input.buttons);
     if !held.is_empty() {
@@ -637,8 +637,10 @@ impl Win {
       }
     }
 
-    if !on {
-      self.input.held.clear();
+    match on {
+      // The app came to the front: its requests for attention end.
+      true => super::app::shell::activated(),
+      false => self.input.held.clear(),
     }
 
     self.mods(if on { keys::mods(state) } else { Modifiers::empty() });
@@ -761,6 +763,11 @@ impl Win {
     }
 
     if self.send(Event::KeyDown(k)) {
+      return;
+    }
+
+    // The menu bar's shortcuts, as macOS runs its key equivalents.
+    if !self.bar.is_null() && bar::key(self.id, &k) {
       return;
     }
 

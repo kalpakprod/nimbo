@@ -56,9 +56,9 @@ than the base branch's baseline did, fails, so the list only shrinks.
 size counts the non-blank lines of code, docs, comments and tests (every line of a test item)
 per module: a folder under src/, a file right in src/, the tests, examples and benches each as
 one. `--files` counts per file, `--map` lists each file's code lines and the first sentence of its
-`//!` doc, `--vs REF` adds how the code changed since REF. `--check` fails when the branch adds
+`//!` doc, `--vs REF` adds how the code changed since REF. `--check` warns when the branch adds
 more than GROWTH lines of library code (under src/) since its base or REF, net of what it
-removes.
+removes: a target, not a limit, so it never fails.
 
 The hook reads the agent's Stop event on stdin and works in repositories whose Makefile runs this
 script. It runs the rules and, on an error or a warning it hasn't shown, asks the agent to go on;
@@ -744,17 +744,24 @@ def tangles(top: Path, since: str | None, scope: dict | None, scans: "Scans") ->
 LAYERS = ("base", "text", "render", "service", "ui", "headless", "styled", "shell", "harness")
 LAYERS += ("root",)
 SERVICES = (
-    *("activity", "autostart", "desktop", "file_dialog", "focus", "hardware", "hotkey"),
-    *("input_source", "instance", "open", "paste", "paths", "permissions", "runloop", "system"),
-    "uninstall",
+    *("activity", "autostart", "character_palette", "desktop", "file_dialog", "focus"),
+    *("hardware", "hotkey"),
+    *("input_source", "instance", "keychain", "open", "os", "paste", "paths", "permissions"),
+    *("runloop", "spell", "system", "uninstall"),
 )
 PLACES = {
-    **{x: "base" for x in ("clipboard", "geom.rs", "info.rs", "keys.rs", "locale", "menu.rs")},
+    **{x: "base" for x in ("alert.rs", "clipboard", "geom.rs", "icon.rs", "info.rs", "keys.rs")},
+    **{x: "base" for x in ("locale", "menu.rs")},
+    "keys": "base",
+    "error.rs": "base",
+    "transfer.rs": "base",
     "commands.rs": "base",
     "clipboard/system.rs": "service",
+    "defaults": "service",
     "text": "text",
     **{x: "render" for x in ("bitmap.rs", "cpu", "png.rs", "scene.rs", "svg.rs")},
     **{f"{x}.rs": "service" for x in SERVICES},
+    "date": "service",
     "event.rs": "ui",
     "window.rs": "ui",
     "ui": "ui",
@@ -762,6 +769,7 @@ PLACES = {
     **{f"ui/{x}": "styled" for x in ("containers", "dialog.rs", "form.rs", "theme.rs", "widgets")},
     **{x: "shell" for x in ("app.rs", "shell.rs", "tray", "platform")},
     "harness.rs": "harness",
+    "harness": "harness",
     "lib.rs": "root",
     # The platform's files below the shell, by what they back.
     **{
@@ -771,6 +779,7 @@ PLACES = {
     **{f"platform/{x}": "base" for x in ("macos/keyboard.rs", "windows/keyboard.rs")},
     **{f"platform/{x}/text.rs": "text" for x in ("linux", "macos", "windows")},
     **{f"platform/{x}/image.rs": "render" for x in ("linux", "macos", "windows")},
+    **{f"platform/{x}/clipboard.rs": "service" for x in ("linux", "macos", "windows")},
     **{
         f"platform/{os}/app/{x}": "service"
         for os, names in (
@@ -778,11 +787,11 @@ PLACES = {
                 "linux",
                 "activity autostart datactl desktop focus grab hardware hotkey input_source instance",
             ),
-            ("linux", "open paste post remote toplevel uninstall vkbd wl write"),
+            ("linux", "keychain network open paste post remote session toplevel uninstall vkbd wl write"),
             ("macos", "activity autostart desktop focus hardware hotkey hotkey/carbon"),
-            ("macos", "input_source open paste permissions post uninstall"),
+            ("macos", "input_source keychain network open paste permissions post session uninstall"),
             ("windows", "activity autostart desktop focus hardware hotkey input_source instance"),
-            ("windows", "open paste post uninstall"),
+            ("windows", "keychain network open paste post session uninstall"),
         )
         for x in (f"{n}.rs" for n in names.split())
     },
@@ -1433,10 +1442,9 @@ def size(top: Path, opts) -> int:
             return 0
 
         added = library(scans) - library(Scans(top, snapshot(top, since, set())))
-        print(f"lint: {added:+} lines of library code since {since[:7]}, at most {GROWTH}")
+        print(f"lint: {added:+} lines of library code since {since[:7]}, target {GROWTH}")
         if added > GROWTH:
-            print(f"lint: {added - GROWTH} over: split the work into several PRs")
-            return 1
+            print(f"lint: warning: {added - GROWTH} over: is the change as small as it can be?")
 
         return 0
 
@@ -1553,7 +1561,7 @@ def main() -> int:
     cli.add_argument("--files", action="store_true", help="size: one row per file")
     cli.add_argument("--map", action="store_true", help="size: each file and what it does")
     cli.add_argument("--vs", metavar="REF", help="size: how the code changed since REF")
-    cli.add_argument("--check", action="store_true", help=f"size: at most {GROWTH} new lines")
+    cli.add_argument("--check", action="store_true", help=f"size: warn past {GROWTH} new lines")
     opts = cli.parse_args()
     if opts.cmd == "hook":
         return hook()

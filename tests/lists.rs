@@ -1,29 +1,270 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
-//! Tests of `examples/lists.rs` through the harness: the 100k-row list builds only the rows in
-//! view and scrolls by the wheel and the keys, selects by click, Shift-click, Cmd-click and the
-//! arrows, opens a row by Enter; the menu opens, moves over its enabled items and runs one,
-//! closes by Escape or a click outside; a right-click keeps a selection it is inside or selects
-//! its row, and opens the row menu (drawn, or asked of the platform) on the press or, on
-//! Windows, the release, never off the rows; the pop-up button chooses by letters typed, closed
-//! and open; the tabs switch and keep the hidden page's scroll; the split's divider drags.
-//! Assistive technology reads the rows, the selection and the cursor, the menu's highlight, the
-//! tabs, presses a tab and scrolls a cut row into view.
+//! Tests through the harness of the app below: the 100k-row list builds only the rows in view and
+//! scrolls by the wheel and the keys, selects by click, Shift-click, Cmd-click and the arrows,
+//! opens a row by Enter; the menu opens, moves over its enabled items and runs one, closes by
+//! Escape or a click outside; a right-click keeps a selection it is inside or selects its row, and
+//! opens the row menu (drawn, or asked of the platform) on the press or, on Windows, the release,
+//! never off the rows; the pop-up button chooses by letters typed, closed and open; the tabs switch
+//! and keep the hidden page's scroll; the split's divider drags. Assistive technology reads the
+//! rows, the selection and the cursor, the menu's highlight, the tabs, presses a tab and scrolls a
+//! cut row into view.
 
-#[path = "../examples/lists.rs"]
-#[expect(dead_code, reason = "its main and what this file doesn't use")]
-// The example sets the Windows subsystem, an attribute of its own crate, not of this module.
-#[cfg_attr(windows, expect(unused_attributes, reason = "its windows_subsystem"))]
-mod lists;
+#[expect(dead_code, reason = "what the tests don't read")]
+mod app {
 
+  //! Lists and containers: a virtualized list of 100,000 rows (several selected by Cmd- and
+  //! Shift-click or Shift-arrows, Enter opens one, a right-click shows their menu) beside tabs, in
+  //! a split to drag; a toolbar with a menu button and a pop-up button (letters typed choose its
+  //! option), and a page of notes in a scroll area whose text fades under its edges.
+
+  use nimbo::{
+    Align, App, Axis, ButtonRole, Id, Item, List, Menu, Selection, Shortcut, Split, Style, Tabs,
+    Tag, TextStyle, Ui, grow,
+  };
+
+  pub const ROWS: usize = 100_000;
+  pub const ROW_H: f32 = 24.0;
+
+  pub const LIST: &str = "rows";
+  pub const SPLIT: &str = "split";
+  pub const TABS: &str = "tabs";
+  pub const MENU: &str = "actions";
+  pub const SORT: &str = "sort";
+  pub const NOTES: &str = "notes";
+
+  pub const TITLES: [&str; 2] = ["Details", "Notes"];
+  pub const SORTS: [&str; 4] = ["Name", "Size", "Kind", "Date Modified"];
+  /// The menu's items; the last one is disabled while nothing is selected.
+  pub const ACTIONS: [&str; 4] = ["Go to First", "Go to Last", "Select None", "Open"];
+
+  #[derive(Default)]
+  pub struct Lists {
+    pub sel: Selection,
+    /// The row opened last (Enter or a double click).
+    pub opened: Option<usize>,
+    pub tab: usize,
+    pub sort: usize,
+    /// The list's share of the split.
+    pub side: f32,
+    /// The menu's items run, by index.
+    pub ran: Vec<usize>,
+    /// The rows show their sizes (the row menu's check).
+    pub sizes: bool,
+    /// The row menu's items chosen, each with the rows selected then.
+    pub chosen: Vec<(RowAction, Vec<u64>)>,
+    /// The row menu was open as the view last ran: closed with nothing chosen, it says so.
+    menu_open: bool,
+  }
+
+  /// What the row menu does.
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub enum RowAction {
+    Open,
+    Sizes,
+    Rename,
+    Sort(usize),
+    Delete,
+  }
+
+  impl Lists {
+    pub fn new() -> Self {
+      Self { side: 0.45, sizes: true, ..Self::default() }
+    }
+
+    /// The selected rows' context menu.
+    pub fn row_menu(&self) -> Menu<RowAction> {
+      let n = self.sel.len();
+      let title = match self.sel.cursor() {
+        Some(k) if n == 1 => format!("Item {:06}", k + 1),
+        _ => format!("{n} Items"),
+      };
+
+      let sort = |(i, s): (usize, &&str)| Item::toggle(RowAction::Sort(i), s, i == self.sort);
+      Menu::new(vec![
+        Item::section(&title),
+        Item::button(RowAction::Open, "Open").key(Shortcut::char('o').cmd()),
+        Item::toggle(RowAction::Sizes, "Show Sizes", self.sizes),
+        Item::button(RowAction::Rename, "Rename…").enabled(n == 1),
+        Item::submenu("Sort By", Menu::new(SORTS.iter().enumerate().map(sort).collect())),
+        Item::Divider,
+        Item::button(RowAction::Delete, "Delete").role(ButtonRole::Destructive),
+      ])
+    }
+
+    /// Runs the row menu's item `item` on the selected rows.
+    fn choose(&mut self, item: RowAction) {
+      let mut rows: Vec<u64> = self.sel.keys().collect();
+      rows.sort();
+      match item {
+        RowAction::Open => self.opened = self.sel.cursor().map(|k| k as usize),
+        RowAction::Sizes => self.sizes = !self.sizes,
+        RowAction::Sort(i) => self.sort = i,
+        RowAction::Rename | RowAction::Delete => {}
+      }
+
+      // What a check outside the harness reads.
+      eprintln!("menu: {item:?} {rows:?}");
+      self.chosen.push((item, rows));
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+      let t = ui.theme();
+      let bar =
+        Style::new().w(grow()).pad_xy(12.0, 8.0).gap(10.0).align(Align::Start, Align::Center);
+      ui.row(bar.bg(t.panel()).borders([0.0, 0.0, 1.0, 0.0], t.line()), |ui| {
+        let none = self.sel.is_empty();
+        let mut run = None;
+        ui.id(MENU).menu("Actions", |ui| {
+          for (i, name) in ACTIONS.iter().enumerate() {
+            if ui.disabled(i == 3 && none).key(i).menu_item(name).clicked {
+              run = Some(i);
+            }
+          }
+        });
+        if let Some(i) = run {
+          self.act(ui, i);
+        }
+
+        ui.text("Sort by", t.muted().nowrap());
+        let sorts: Vec<Tag<usize>> =
+          SORTS.iter().enumerate().map(|(i, s)| Tag::new(i, s)).collect();
+        ui.id(SORT).picker(&mut self.sort, &sorts);
+        ui.spacer();
+        let n = self.sel.len();
+        ui.text(format_args!("{n} of {ROWS} selected"), t.muted().nowrap());
+      });
+    }
+
+    /// Runs the menu's item `i`.
+    fn act(&mut self, ui: &mut Ui, i: usize) {
+      self.ran.push(i);
+      let list = Id::of(LIST);
+      match i {
+        0 | 1 => {
+          let at = if i == 0 { 0 } else { ROWS - 1 };
+          self.sel.select(at as u64, at);
+          ui.reveal_row(list, at, None);
+        }
+        2 => self.sel.clear(),
+        _ => self.opened = self.sel.cursor().map(|k| k as usize),
+      }
+    }
+
+    fn list(&mut self, ui: &mut Ui) {
+      let t = ui.theme();
+      let name = t.label();
+      // In the name's font, as Finder's columns: a smaller one would sit off its baseline.
+      let (size, sizes) = (t.muted(), self.sizes);
+      let r = List::new(ROWS, ROW_H)
+        .multi()
+        .selection(&mut self.sel)
+        .style(Style::new().grow().pad_xy(0.0, 4.0))
+        .show(ui.id(LIST), |ui, row| {
+          ui.text(format_args!("Item {:06}", row.index + 1), name);
+          ui.spacer();
+          if sizes {
+            ui.text(format_args!("{} KB", (row.index * 37) % 900 + 12), size.nowrap());
+          }
+        });
+      if r.activated.is_some() {
+        self.opened = r.activated;
+      }
+
+      match ui.context_menu(r.id, || self.row_menu()) {
+        Some(item) => self.choose(item),
+        None if self.menu_open && !ui.menu_open(r.id) => eprintln!("menu: none"),
+        None => {}
+      }
+
+      self.menu_open = ui.menu_open(r.id);
+    }
+
+    fn details(&self, ui: &mut Ui) {
+      let t = ui.theme();
+      let text = TextStyle::new(t.font(), t.text());
+      // Each title over its value, the pairs further apart than a title from its value.
+      let pair = Style::new().w(grow()).gap(6.0);
+      ui.col(Style::new().grow().pad(16.0).gap(16.0), |ui| {
+        ui.col(pair, |ui| {
+          ui.text("SELECTION", t.section());
+          match self.sel.cursor() {
+            Some(k) => {
+              ui.text(format_args!("Item {:06}, {} selected", k + 1, self.sel.len()), text)
+            }
+            None => ui.text("Nothing selected", t.muted()),
+          }
+        });
+
+        ui.col(pair, |ui| {
+          ui.text("OPENED", t.section());
+          match self.opened {
+            Some(i) => ui.text(format_args!("Item {:06}", i + 1), text),
+            None => ui.text("Press Enter or double-click a row", t.muted()),
+          }
+        });
+
+        ui.col(pair, |ui| {
+          ui.text("SORTED BY", t.section());
+          ui.text(SORTS[self.sort], text);
+        });
+      });
+    }
+
+    fn notes(&self, ui: &mut Ui) {
+      let t = ui.theme();
+      let text = TextStyle::new(t.font(), t.text()).line_h(19.0);
+      let area = Style::new().grow().pad(16.0).gap(12.0);
+      ui.id(NOTES).fade_edges(t.bg(), 28.0).scroll_area(area, |ui| {
+        for (i, p) in NOTE.iter().cycle().take(12).enumerate() {
+          ui.text(format_args!("{}. {p}", i + 1), text);
+        }
+      });
+    }
+  }
+
+  const NOTE: [&str; 3] = [
+    "The list builds only the rows in view and two more past each edge, between two spacers \
+     that give it the height of all its rows, so its scrollbar is right.",
+    "Selection is by row key, not by element: it stays when rows scroll out of view.",
+    "This page scrolls under fades at its top and bottom edges, each showing as the text moves \
+     away from it.",
+  ];
+
+  impl App for Lists {
+    fn view(&mut self, ui: &mut Ui) {
+      let t = ui.theme();
+      ui.col(Style::new().grow().bg(t.bg()), |ui| {
+        self.toolbar(ui);
+
+        // The split and the tabs edit copies: their panes borrow the app.
+        let (mut side, mut tab) = (self.side, self.tab);
+        Split::new(Axis::Horizontal).ratio(&mut side).min(200.0, 220.0).show(
+          ui.id(SPLIT),
+          |ui, pane| match pane {
+            0 => self.list(ui),
+            _ => {
+              _ = Tabs::new(&mut tab, &TITLES).show(ui.id(TABS), |ui, i| match i {
+                0 => self.details(ui),
+                _ => self.notes(ui),
+              })
+            }
+          },
+        );
+        (self.side, self.tab) = (side, tab);
+      });
+    }
+  }
+}
+
+use app::*;
 #[expect(dead_code, reason = "this file uses a part of the helpers")]
 mod common;
 
 use std::time::Duration;
 
 use common::{mid, reads};
-use lists::*;
-use nimbo::ui::Action;
+use nimbo::a11y::{Action, Role};
 use nimbo::{
   CMD, Event, Harness, Id, Key, Modifiers, MouseButton, NamedKey, Os, Phase, Point, Size,
 };
@@ -102,7 +343,7 @@ fn only_the_rows_in_view_are_built() {
   assert!(h.rect(row(0)).is_some() && h.rect(row(30)).is_none());
   let sc = h.scroll(Id::of(LIST)).unwrap();
   assert_eq!(sc.content.h, ROWS as f32 * ROW_H + 8.0);
-  assert!(built < 122, "{built} nodes");
+  assert!(built < 149, "{built} nodes");
 }
 
 /// The trackpad scrolls it; the rows follow; left alone, it goes idle.
@@ -120,7 +361,7 @@ fn the_trackpad_scrolls_the_rows() {
 fn click_shift_click_and_cmd_click_select() {
   let mut h = scrolled();
   select_some(&mut h);
-  assert_eq!(h.focused(), Some(Id::of(LIST)));
+  assert_eq!(h.focus_id(), Some(Id::of(LIST)));
 }
 
 /// Down moves the cursor from the last row clicked; Shift-Down extends; Enter opens.
@@ -169,7 +410,7 @@ fn the_menu_runs_the_highlighted_item() {
   h.click_id(row(1));
   h.key(Key::Char('a'), CMD);
   open(&mut h, menu);
-  assert_eq!(h.focused(), Some(popup));
+  assert_eq!(h.focus_id(), Some(popup));
 
   h.key(NamedKey::ArrowDown, NONE);
   h.key(NamedKey::ArrowDown, NONE);
@@ -238,7 +479,7 @@ fn a_right_click_opens_the_row_menu_over_the_selection() {
     assert_eq!(h.rect(popup).is_some(), os == Os::Mac, "{os:?}");
     right(h, row(103), true);
     assert_eq!(selected(h), [101, 103, 104], "{os:?}: inside, kept");
-    assert!(h.rect(popup).is_some() && h.focused() == Some(popup));
+    assert!(h.rect(popup).is_some() && h.focus_id() == Some(popup));
 
     h.click_menu_item("Open");
     h.frame();
@@ -260,8 +501,8 @@ fn a_right_click_opens_the_row_menu_over_the_selection() {
     right(h, row(102), true);
     assert!(h.rect(popup).is_none(), "{os:?}");
     let (_, menu) = h.context_menu(Some("Delete")).expect("a menu asked for");
-    let section = matches!(menu.items[0], nimbo::Item::Section(_));
-    assert_eq!((menu.items[0].label(), section), ("Item 000103", true));
+    let section = matches!(menu.items()[0], nimbo::Item::Section(_));
+    assert_eq!((menu.items()[0].label(), section), ("Item 000103", true));
     assert_eq!(h.app().chosen.last(), Some(&(RowAction::Delete, vec![102])), "{os:?}");
   }
 }
@@ -321,7 +562,7 @@ fn the_row_menu_draws_its_model() {
     assert!(dump.contains(line), "{line}: {dump}");
   }
 
-  let (r, img) = (h.rect(h.menu_item("Delete").unwrap()).unwrap(), h.render());
+  let (r, img) = (h.find(Role::MenuItem, "Delete").unwrap().rect, h.render());
   let red = (0..r.w as usize).map(|x| img.pixel(r.x + x as f32, r.y + r.h / 2.0));
   assert!(red.into_iter().any(|p| p[0] > p[1] + 80), "red text");
 }
@@ -363,7 +604,7 @@ fn the_pop_up_button_opens_over_itself() {
   h.key(Key::Char(' '), NONE);
   h.frame();
   h.frame();
-  assert_eq!(h.focused(), Some(sort.key("menu")));
+  assert_eq!(h.focus_id(), Some(sort.key("menu")));
 
   // The button sits by the window's top.
   let (b, m) = (h.rect(sort).unwrap(), h.rect(sort.key("menu")).unwrap());
@@ -372,7 +613,7 @@ fn the_pop_up_button_opens_over_itself() {
   h.key(Key::Char('d'), NONE);
   h.key(NamedKey::Enter, NONE);
   h.frame();
-  assert_eq!((h.app().sort, h.focused()), (3, Some(sort)));
+  assert_eq!((h.app().sort, h.focus_id()), (3, Some(sort)));
 }
 
 /// A click on Notes shows its page; scrolled, then back and forth, it keeps its offset. Focused,

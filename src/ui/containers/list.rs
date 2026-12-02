@@ -1,333 +1,114 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
-//! Virtualized lists: only the rows in view, and a few around them, are built each frame,
-//! between two spacers that give the scroll area the whole content height, so a list of 100k
-//! rows costs what the forty on screen do and its scrollbar is right.
-//!
-//! [List] is nimbo's take on SwiftUI's `List` (with its `Section`s, selection, context menus and
-//! keyboard): its behaviour is the target to move towards, not a 1:1 copy. The app builds only
-//! what a row and a section header show; the list does the selection, the clicks, the keys and
-//! the highlight.
-//!
-//! ```ignore
-//! ui.list(Id::of("rows"), self.rows.len(), 22.0, |ui, i| ui.label(&self.rows[i]));
-//! let r = List::new(self.files.len(), 22.0)
-//!   .key(&|i| self.files[i].id)
-//!   .multi()
-//!   .selection(&mut self.sel)
-//!   .show(ui.id("files"), |ui, row| ui.label(&self.files[row.index].name));
-//! if let Some(i) = r.activated { self.open(i) }
-//! if r.delete { self.ask_delete() } // the app's confirmation, then `self.sel.retain(..)`
-//!
-//! // Rows grouped by day: `starts` the first row of each day, its header 32 high.
-//! let head = |ui: &mut Ui, g: usize| {
-//!   ui.text(&self.days[g].title, t.label());
-//!   ui.spacer();
-//!   ui.text(&self.days[g].note, t.muted());
-//! };
-//! let list = List::new(self.entries.len(), 44.0).sections(&self.starts, 32.0, &head);
-//! ```
-//!
-//! Sections, as SwiftUI's `Section(header:)`: the rows stay one run of indices, `starts` says
-//! where each section begins and a header is built with `head(ui, section)` above its first row.
-//! Headers are not rows: they take no selection, focus or keys, Shift and Cmd-A cover the rows
-//! only, and all are one height, so where a row lies is still arithmetic (a binary search of
-//! `starts`) and a list of 100k rows in a thousand sections costs what one without them does. A
-//! header's box has the rows' side padding, its content at the bottom.
-//!
-//! The look is a plain list, or [ListStyle::Grouped] ([List::list_style]): each section's rows on
-//! a rounded plate as a grouped form's ([FormStyle::plates]), the header over it, the list's
-//! own selection filling a row's piece of the plate. No hover fill, as SwiftUI's on macOS;
-//! [Row::hover] is there for an app that draws its own.
-//!
-//! The rows to build come from the scroll offset as of the last frame and the input since,
-//! clamped to the new content; when the layout shows more than was built (the viewport grew,
-//! the offset was clamped) the view runs again at once, so a frame never shows a gap.
-//!
-//! Selection is by row key ([List::key], the index by default), never by visible element: it
-//! stays right when rows scroll out, are inserted above or the list is re-sorted. It lives in
-//! the app ([List::selection]) or the list's own state. A press selects, on a row's text too,
-//! but one on a control in it (a button) is the control's, as in SwiftUI; with [List::multi],
-//! Cmd-click (Ctrl-click on Windows and Linux) toggles a row and Shift-click selects from the
-//! anchor; a secondary click selects the row alone unless it is selected, for the app's context
-//! menu ([Ui::context_menu]), which one off the rows (the scrollbar, a header) doesn't open. A
-//! plain press on the list's ground (a header, the padding, the room under the rows; not a
-//! control there nor a scrollbar) clears the selection, as a table view's on macOS. Keys,
-//! while the list has focus (a press gives it), come as the platform's commands: Up and Down (Shift
-//! extends), Page Up and Page Down, Home and End or Cmd-Up and Cmd-Down, Cmd-A, and Enter, which
-//! activates the row, as a double click does. Delete or Backspace (Cmd-Backspace too on a Mac) ask
-//! to delete the selection ([ListResponse::delete], SwiftUI's `onDeleteCommand`); Escape clears it.
-//! Either, with nothing selected, goes on to the app. The row the keys moved to scrolls into view;
-//! so does [Ui::reveal_row]. Disabled ([Ui::disabled]), it takes no input or focus and dims.
-//!
-//! The behaviour is [Ui::list_behavior] and [Ui::list_rows] (selection, keys, presses,
-//! virtualization), its rows' fills the look: [List::unstyled] leaves the fills to the app, which
-//! draws them from [Row].
+//! The System Settings lists over the headless [List]: the selected rows on a rounded fill inset
+//! from the sides ([InsetListStyle], the window's default, which the shell puts), or each
+//! section's rows on a rounded plate as a grouped form's ([InsetGroupedListStyle]). No hover fill,
+//! as SwiftUI's on macOS; [Row::hovered] is there for an app that draws its own.
 
-use std::ops::Range;
-
-use crate::scene::{Frame, Rect, alpha};
-use crate::ui::behavior::Selection;
+use crate::scene::{Color, Frame, Rect, alpha};
 use crate::ui::form::Piece;
-use crate::ui::{Align, Cursor, FormStyle, Id, ListRows, Style, Ui, grow, px};
+use crate::ui::{Clip, FormStyle, ListConfiguration, ListLayout, ListStyle, Style, Theme, Ui, pct};
+#[cfg(doc)]
+use crate::ui::{List, Row};
 
-/// What builds a section's header: `head(ui, section)`.
-type Head<'s> = &'s dyn Fn(&mut Ui<'_>, usize);
-
-// MARK: List
-
-/// A row being built: where it is and how it shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Row {
-  pub index: usize,
-  pub key: u64,
-  /// The row's element: `list.key(("row", key))`.
-  pub id: Id,
-  pub selected: bool,
-  /// The hover fade, 0 to 1.
-  pub hover: f32,
-  /// The row keys move from.
-  pub cursor: bool,
-  /// The list has focus (selected rows are drawn in the accent then).
-  pub focused: bool,
+/// The selected rows' fill: the accent while the list has focus in the key window, else grey.
+fn selection(t: &Theme, focused: bool) -> Color {
+  match focused {
+    true => t.selection,
+    false => alpha(t.text, if t.scheme.is_dark() { 0.10 } else { 0.08 }),
+  }
 }
 
-/// What a list got this frame.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListResponse {
-  pub id: Id,
-  /// The selection changed.
-  pub changed: bool,
-  /// A row was pressed (and selected as the press asked).
-  pub pressed: Option<usize>,
-  /// A row was double-clicked, or Enter pressed on the cursor row.
-  pub activated: Option<usize>,
-  /// Delete or Backspace with rows selected: the app asks to delete them.
-  pub delete: bool,
-  /// The rows built.
-  pub shown: Range<usize>,
-  pub focused: bool,
-}
+/// As SwiftUI's `.inset` on macOS: rows padded 16 at their sides, the selection rounded 10 in
+/// from them, one over adjacent rows; in the accent while the list has focus, else grey; dimmed
+/// when disabled. The window's default, which the shell puts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InsetListStyle;
 
-/// A [List]'s look ([List::list_style]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ListStyle {
-  /// Rows edge to edge, a selected one filled, as SwiftUI's `.plain`.
-  #[default]
-  Plain,
-  /// Each section's rows on a rounded plate, as a grouped form's ([FormStyle::plates]): the
-  /// header above it, a hairline between rows (inside the row's height, at its top; none beside
-  /// a selected row), the selection filling a row's piece of the plate. The box is padded as a
-  /// form page and the rows as a form's, unless [List::style] or [List::row_style] say otherwise.
-  /// SwiftUI's `InsetGroupedListStyle` is this on iOS only; on macOS it has none.
-  Grouped,
-}
-
-/// A virtualized list ([Ui::list] for the simple case); see the module's docs.
-pub struct List<'s> {
-  n: usize,
-  h: f32,
-  key: Option<&'s dyn Fn(usize) -> u64>,
-  sel: Option<&'s mut Selection>,
-  multi: bool,
-  /// Where each section starts, its header's height and what builds it.
-  sections: Option<(&'s [usize], f32, Head<'s>)>,
-  /// The box and the rows' as the app set them, else the look's.
-  style: Option<Style>,
-  row: Option<Style>,
-  /// Rows filled from the theme when selected.
-  fill: bool,
-  /// Plain, or each section's rows on a plate ([List::list_style]).
-  look: ListStyle,
-}
-
-impl<'s> List<'s> {
-  /// `count` rows `row_h` high, growing to fill its parent.
-  pub fn new(count: usize, row_h: f32) -> Self {
-    Self {
-      n: count,
-      h: row_h,
-      key: None,
-      sel: None,
-      multi: false,
-      sections: None,
-      style: None,
-      row: None,
-      fill: true,
-      look: ListStyle::Plain,
-    }
+impl ListStyle for InsetListStyle {
+  fn layout(&self, _: &Ui<'_>) -> ListLayout {
+    let d = ListLayout::default();
+    ListLayout { row: d.row.pad_xy(16.0, 0.0), ..d }
   }
 
-  /// Row keys, unique and stable while the row is the same thing; the index by default.
-  pub fn key(self, key: &'s dyn Fn(usize) -> u64) -> Self {
-    Self { key: Some(key), ..self }
-  }
-
-  /// The selection, held by the app; without it the list keeps its own.
-  pub fn selection(self, sel: &'s mut Selection) -> Self {
-    Self { sel: Some(sel), ..self }
-  }
-
-  /// Several rows at a time: Cmd-click toggles, Shift-click and Shift-arrows extend, Cmd-A
-  /// selects all. The list sets its selection's mode ([Selection::multiple]) as each build says:
-  /// one built without it selects one row at a time.
-  pub fn multi(self) -> Self {
-    Self { multi: true, ..self }
-  }
-
-  /// Rows in sections, as SwiftUI's `Section(header:)`: section `g` starts at row `starts[g]`
-  /// (ascending, none empty), under a header `head_h` high built with `head(ui, g)`, which
-  /// takes no selection, focus or keys (see the module's docs). Rows before the first start have
-  /// none; grouped, a header but one at the top has the gap between plates above it, on
-  /// top of `head_h`. One slice and one callback rather than a section per value: the app keeps the
-  /// starts it has, the list finds a row's place by a binary search of them, and it builds only
-  /// the headers in view, as it does the rows.
-  pub fn sections(self, starts: &'s [usize], head_h: f32, head: Head<'s>) -> Self {
-    Self { sections: Some((starts, head_h, head)), ..self }
-  }
-
-  /// The list's box (a scroll area): its size and padding; its gap is 0.
-  pub fn style(self, style: Style) -> Self {
-    Self { style: Some(style), ..self }
-  }
-
-  /// Each row's box: width, padding, gap and alignment; the list sets its height and fill.
-  pub fn row_style(self, row: Style) -> Self {
-    Self { row: Some(row), ..self }
-  }
-
-  /// The list's look, as SwiftUI's `.listStyle` ([ListStyle]); plain by default.
-  pub fn list_style(self, look: ListStyle) -> Self {
-    Self { look, ..self }
-  }
-
-  /// Rows with no fill: the app draws selection and hover itself from [Row], the list keeps
-  /// the behaviour (selection, keys, scrolling, virtualization).
-  pub fn unstyled(self) -> Self {
-    Self { fill: false, ..self }
-  }
-
-  /// Builds the rows in view with `row(ui, row)` inside the list's scroll area, after applying
-  /// the input since the last frame.
-  pub fn show<'a>(self, ui: &mut Ui<'a>, mut f: impl FnMut(&mut Ui<'a>, Row)) -> ListResponse {
-    /// The selection, when the app doesn't hold it.
-    #[derive(Default)]
-    struct Own(Selection);
-
+  fn make_body<'a>(&self, ui: &mut Ui<'a>, mut c: ListConfiguration<'_, 'a>) {
+    const INSET: f32 = 10.0;
+    const RADIUS: f32 = 5.0;
     let t = ui.theme();
-    let id = ui.take_id();
-    let List { n, h, fill, multi, look, .. } = self;
-    let grouped = look == ListStyle::Grouped;
-    let fs = FormStyle::plates(&t);
-    let row = Style::new().w(grow()).align(Align::Start, Align::Center);
-    let (style, row) = match grouped {
-      true => (Style::new().grow().pads(fs.page.pad), row.pad_xy(fs.row.pad[1], 0.0).gap(fs.gap)),
-      false => (Style::new().grow(), row.pads([0.0, 14.0, 0.0, 10.0]).gap(8.0)),
-    };
+    let fill = selection(&t, c.is_focused());
+    let frame = if c.is_enabled() { c.frame() } else { c.frame().opacity(t.disabled) };
+    ui.scroll_area(frame, |ui| {
+      c.rows(ui, |ui, mut r| {
+        // Square where a selected row above or below joins it.
+        let bg = if r.is_selected() { fill } else { [0.0; 4] };
+        let top = if r.is_after_selected() && !r.is_first() { 0.0 } else { RADIUS };
+        let end = if r.is_before_selected() { 0.0 } else { RADIUS };
 
-    let (style, row) = (self.style.unwrap_or(style), self.row.unwrap_or(row));
-    let (starts, head_h, head) = self.sections.unwrap_or((&[], 0.0, &|_, _| {}));
-    // Grouped, the space between plates above each header but one at the top.
-    let gap = if grouped { fs.page.gap + fs.head_pad[0] } else { 0.0 };
-    let rows = ListRows::new(n, h).sections(starts, head_h).section_spacing(gap);
-    let rows = rows.padding(style.pad[0], style.pad[2]);
-    let keyf = self.key;
-    let key = move |i: usize| keyf.map_or(i as u64, |k| k(i));
-    let mut own = None;
-    let sel = match self.sel {
-      Some(s) => s,
-      None => own.insert(std::mem::take(&mut ui.state::<Own>(id).0)),
-    };
+        // The fill, an element of its own in the row so that it fades with it, takes the row's
+        // whole box, whatever its content.
+        let frame = r.frame();
+        let [t, right, b, left] = frame.pad;
+        let (ir, il) = (INSET.min(right), INSET.min(left));
 
-    // The mode is this build's, whatever the selection had.
-    if sel.is_multiple() != multi {
-      *sel = std::mem::take(sel).multiple(multi);
-    }
-
-    let b = ui.list_behavior(id, rows, sel, &key);
-    let (disabled, focused) = (b.disabled, b.focused);
-    // Its selection in the accent while it has focus in the key window.
-    let sel_bg = match focused {
-      true => t.selection,
-      false => alpha(t.text, if t.scheme.is_dark() { 0.10 } else { 0.08 }),
-    };
-
-    // Disabled, it dims.
-    let style = b.style(style.gap(0.0));
-    let style = if disabled { style.opacity(t.disabled) } else { style };
-    let sel = b.selection();
-    let mut shown = 0..0;
-    ui.with_id(id).scroll_area(style, |ui| {
-      // A header: the rows' side padding, its content at the bottom, by its first row.
-      let [_, pad_r, _, pad_l] = row.pad;
-      let below = if grouped { fs.head_pad[2] } else { 4.0 };
-      let hs = Style { pad: [0.0, pad_r, below, pad_l], ..row }.bg([0.0; 4]);
-      let hs = hs.align(Align::Start, Align::End);
-      let dim = if disabled { t.disabled } else { 1.0 };
-      let mut above = false;
-
-      shown = ui.list_rows(&b, |ui, i, k| {
-        let header = rows.header(i);
-        if let Some(head_at) = header {
-          ui.key(("head", k)).row(hs.h(px(head_at.height)), |ui| head(ui, head_at.section));
-        }
-
-        let rid = id.key(("row", k));
-        let selected = sel.contains(k);
-        let hover = ui.hot(rid, !disabled && ui.hovered(rid));
-        let bg = if fill && selected { sel_bg } else { [0.0; 4] };
-        let cursor = sel.cursor() == Some(k);
-        let r = Row { index: i, key: k, id: rid, selected, hover, cursor, focused };
-
-        // Disabled, the same id (keyed in the list) taking no input.
-        let ui = match disabled {
-          true => ui.key(("row", k)),
-          false => ui.with_id(rid),
+        // A clip inside the padding goes with the padding, onto the fill.
+        let (clip, inside) = match frame.clip {
+          Clip::Content => (Clip::None, Clip::Content),
+          c => (c, Clip::None),
         };
 
-        let s = if disabled { row.h(px(h)) } else { row.h(px(h)).cursor(Cursor::Pointer) };
-        if !grouped {
-          ui.row(s.bg(bg), |ui| f(ui, r));
-          return;
-        }
+        let (gap, align) = (frame.gap, frame.align);
+        let inner = Style { size: [pct(100.0); 2], gap, align, clip: inside, ..Style::new() };
+        let inner = inner.pads([t, right - ir, b, left - il]).bg(bg).radii([top, top, end, end]);
+        let outer = Style { clip, ..frame.pads([0.0, ir, 0.0, il]) };
+        ui.row(outer, |ui| ui.row(inner, |ui| r.content(ui)));
+      })
+    });
+  }
+}
 
+/// Each section's rows on a rounded plate, as a grouped form's ([FormStyle::plates]): the header
+/// above it, a hairline between rows (inside the row's height, at its top; none beside a
+/// selected row), the selection filling a row's piece of the plate. The box is padded as a form
+/// page and the rows as a form's, unless [List::style] or [List::row_style] say otherwise; a
+/// header but one at the top has the gap between plates above it. SwiftUI's
+/// `InsetGroupedListStyle` is this on iOS only; on macOS it has none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InsetGroupedListStyle;
+
+impl ListStyle for InsetGroupedListStyle {
+  fn layout(&self, ui: &Ui<'_>) -> ListLayout {
+    let (fs, d) = (FormStyle::plates(&ui.theme()), ListLayout::default());
+    ListLayout {
+      frame: d.frame.pads(fs.page.pad),
+      row: d.row.pad_xy(fs.row.pad[1], 0.0).gap(fs.gap),
+      section_spacing: fs.page.gap + fs.head_pad[0],
+      header_padding: fs.head_pad[2],
+    }
+  }
+
+  fn make_body<'a>(&self, ui: &mut Ui<'a>, mut c: ListConfiguration<'_, 'a>) {
+    let t = ui.theme();
+    let (fs, fill) = (FormStyle::plates(&t), selection(&t, c.is_focused()));
+    let dim = if c.is_enabled() { 1.0 } else { t.disabled };
+    let frame = if c.is_enabled() { c.frame() } else { c.frame().opacity(dim) };
+    ui.scroll_area(frame, |ui| {
+      c.rows(ui, |ui, mut r| {
         // A piece of its section's plate, rounded at the section's ends; the fill and the
         // hairline painted over it.
-        let first = i == 0 || header.is_some();
-        let last = i + 1 == n || rows.header(i + 1).is_some();
+        let bg = if r.is_selected() { fill } else { [0.0; 4] };
         let corner = fs.group.radii[0];
-        let (top, end) = (first as u8 as f32 * corner, last as u8 as f32 * corner);
+        let (top, end) = (r.is_first() as u8 as f32 * corner, r.is_last() as u8 as f32 * corner);
         let radii = [top, top, end, end];
-        let lined = (!first && !selected && !above) as u8 as f32;
+        let lined = (!r.is_first() && !r.is_selected() && !r.is_after_selected()) as u8 as f32;
         let line = alpha(fs.divider, fs.divider[3] * dim * lined);
+
         let (dimmed, inset, hair) = (alpha(bg, bg[3] * dim), fs.inset, fs.hairline);
         let piece = Piece { fill: dimmed, radii, line, inset, hair };
         let paint = move |f: &mut Frame, at: Rect| piece.paint(f, at);
-        ui.canvas_row(Style { radii, ..s.bg(fs.group.bg) }, paint, |ui| f(ui, r));
-        above = selected;
-      });
+        let s = Style { radii, ..r.frame().bg(fs.group.bg) };
+        ui.canvas_row(s, paint, |ui| r.content(ui));
+      })
     });
-
-    let (changed, pressed, activated, delete) = (b.changed, b.pressed, b.activated, b.delete);
-    if let Some(own) = own {
-      ui.state::<Own>(id).0 = own;
-    }
-
-    ListResponse { id, changed, pressed, activated, delete, shown, focused }
-  }
-}
-
-impl<'a> Ui<'a> {
-  /// A list of `count` rows `row_h` high, built with `row(ui, index)` only for the rows in view;
-  /// one selected at a time ([List] for the rest).
-  pub fn list(
-    &mut self,
-    id: Id,
-    count: usize,
-    row_h: f32,
-    mut row: impl FnMut(&mut Ui<'a>, usize),
-  ) -> ListResponse {
-    List::new(count, row_h).show(self.with_id(id), |ui, r| row(ui, r.index))
   }
 }
 
@@ -335,15 +116,14 @@ impl<'a> Ui<'a> {
 mod tests {
   use std::time::Duration;
 
-  use keyboard_types::Modifiers;
-
   use super::*;
+  use crate::Modifiers;
   use crate::app::Event;
   use crate::keys::{CMD, Os};
   use crate::scene::{Point, Size};
-  use crate::ui::UiState;
   use crate::ui::input::ScrollState;
   use crate::ui::layout::tests::Fake;
+  use crate::ui::{Id, List, PlainListStyle, Selection, UiState, UnitPoint, grow, px};
 
   fn sorted(s: &Selection) -> Vec<u64> {
     let mut v: Vec<_> = s.keys().collect();
@@ -383,7 +163,7 @@ mod tests {
   impl crate::App for Rows {
     fn view(&mut self, ui: &mut Ui) {
       if !std::mem::replace(&mut self.asked, true) {
-        ui.reveal_row(Id::of("list"), 500);
+        ui.reveal_row(Id::of("list"), 500, None);
       }
 
       ui.col(Style::new().w(px(200.0)).h(px(200.0)), |ui| {
@@ -399,7 +179,7 @@ mod tests {
 
   #[test]
   fn a_row_revealed_early_a_cancelled_press_and_a_disabled_list() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Rows::default(), Size::new(300.0, 300.0), 1.0);
     let row = |k: u64| Id::of("list").key(("row", k));
 
@@ -441,11 +221,11 @@ mod tests {
     h.frame();
     h.app_mut().off = true;
     h.frame();
-    assert_eq!(h.focused(), None);
+    assert_eq!(h.focus_id(), None);
     let c = h.rect(row(498)).unwrap();
     h.click(c.x + 5.0, c.y + 5.0);
     h.frame();
-    assert_eq!((h.app().sel.cursor(), h.focused()), (Some(497), None));
+    assert_eq!((h.app().sel.cursor(), h.focus_id()), (Some(497), None));
     assert!(h.click_id(Id::of("b")));
     assert_eq!(h.app().clicks, 1);
   }
@@ -471,8 +251,7 @@ mod tests {
 
   #[test]
   fn headers_take_no_selection_keys_or_cmd_a() {
-    use crate::NamedKey as K;
-    use crate::harness::Harness;
+    use crate::{Harness, NamedKey as K};
     let mut h = Harness::new(Days::default(), Size::new(300.0, 300.0), 1.0);
     let id = Id::of("list");
     let (row, head) = (|k: u64| id.key(("row", k)), |k: u64| id.key(("head", k)));
@@ -532,8 +311,7 @@ mod tests {
   /// The mode is the build's: a list built again without `.multi()` selects one row at a time.
   #[test]
   fn a_list_selects_one_row_again_without_multi() {
-    use crate::NamedKey as K;
-    use crate::harness::Harness;
+    use crate::{Harness, NamedKey as K};
     let mut h = Harness::new(Modes(true, Selection::default()), Size::new(300.0, 100.0), 1.0);
     h.frame();
     h.app_mut().0 = false;
@@ -569,8 +347,7 @@ mod tests {
 
   #[test]
   fn a_page_is_a_viewport_over_the_headers() {
-    use crate::NamedKey as K;
-    use crate::harness::Harness;
+    use crate::{Harness, NamedKey as K};
     let mut h = Harness::new(Threes::default(), Size::new(300.0, 300.0), 1.0);
     let id = Id::of("list");
     let row = |k: u64| id.key(("row", k));
@@ -594,10 +371,121 @@ mod tests {
     assert!(r6.y >= v.y && r6.y + r6.h <= v.y + v.h + 0.5, "{r6:?} in {v:?}");
   }
 
+  /// A press on a header keeps the selection when a wheel moved the rows after the frame it hit.
+  #[test]
+  fn a_header_pressed_as_the_wheel_moves_keeps_the_selection() {
+    use crate::app::{Event, Phase};
+    use crate::{Harness, Point};
+    let mut h = Harness::new(Threes::default(), Size::new(300.0, 300.0), 1.0);
+    let id = Id::of("list");
+    h.frame();
+    h.click_id(id.key(("row", 0u64)));
+    h.frame();
+
+    // The second header is 90 to 120 down; the wheel takes the rows 30 up before it shows.
+    let list = h.rect(id).unwrap();
+    let (x, y) = (list.x + 50.0, list.y + 100.0);
+    let (pos, delta, mods) = (Point::new(x, y), Point::new(0.0, -30.0), Modifiers::empty());
+    let (phase, momentum) = (Phase::None, Phase::None);
+    h.event(Event::Scroll { pos, delta, precise: true, phase, momentum, mods });
+    h.press(x, y);
+    h.release(x, y);
+    h.frame();
+    assert_eq!(h.app().sel.cursor(), Some(0));
+  }
+
+  /// A quick click that went down on a header keeps the selection wherever it was released.
+  #[test]
+  fn a_quick_click_down_on_a_header_keeps_the_selection() {
+    use crate::Harness;
+    let mut h = Harness::new(Threes::default(), Size::new(300.0, 300.0), 1.0);
+    let id = Id::of("list");
+    h.frame();
+    h.click_id(id.key(("row", 0u64)));
+    h.frame();
+
+    // Down at the second header's foot (90 to 120), up on the row under it.
+    let list = h.rect(id).unwrap();
+    let x = list.x + 50.0;
+    h.press(x, list.y + 118.0);
+    h.release(x, list.y + 122.0);
+    h.frame();
+    assert_eq!(h.app().sel.cursor(), Some(0));
+  }
+
+  /// Rows under content margins: End shows the last one whole.
+  #[test]
+  fn rows_under_content_margins_show_the_last_one() {
+    use crate::ui::ContentMarginPlacement;
+    use crate::{Harness, NamedKey};
+    #[derive(Default)]
+    struct Margined(Selection);
+    impl crate::App for Margined {
+      fn view(&mut self, ui: &mut Ui) {
+        ui.col(Style::new().w(px(200.0)).h(px(200.0)), |ui| {
+          let list = List::new(30, 20.0).selection(&mut self.0).style(Style::new().grow());
+          let m = ContentMarginPlacement::ScrollContent;
+          list.show(ui.content_margins([28.0, 0.0, 12.0, 0.0], m).id("list"), |ui, _| {
+            ui.label("row");
+          });
+        });
+      }
+    }
+
+    let mut h = Harness::new(Margined::default(), Size::new(300.0, 300.0), 1.0);
+    let id = Id::of("list");
+    h.frame();
+    let first = h.rect(id.key(("row", 0u64))).unwrap();
+    assert_eq!(first.y - h.rect(id).unwrap().y, 28.0);
+
+    h.click_id(id.key(("row", 0u64)));
+    h.key(NamedKey::End, Modifiers::empty());
+    h.frame();
+    h.frame();
+    let (v, last) = (h.rect(id).unwrap(), h.rect(id.key(("row", 29u64))).unwrap());
+    assert!(last.y >= v.y && last.y + last.h <= v.y + v.h - 12.0 + 0.5, "{last:?} in {v:?}");
+  }
+
+  /// In a short list at the bottom anchor, a press on a header keeps the selection and one on
+  /// the room above the rows clears it.
+  #[test]
+  fn headers_at_the_anchor_keep_the_selection() {
+    use crate::Harness;
+    use crate::ui::UnitPoint;
+    #[derive(Default)]
+    struct Low(Selection);
+    impl crate::App for Low {
+      fn view(&mut self, ui: &mut Ui) {
+        let head = |ui: &mut Ui, _: usize| ui.label("head");
+        ui.col(Style::new().w(px(200.0)).h(px(200.0)), |ui| {
+          let list = List::new(4, 20.0).sections(&[0, 2], 20.0, &head).selection(&mut self.0);
+          let list = list.style(Style::new().grow());
+          list.show(ui.default_scroll_anchor(UnitPoint::BOTTOM).id("list"), |ui, _| {
+            ui.label("row");
+          });
+        });
+      }
+    }
+
+    let mut h = Harness::new(Low::default(), Size::new(300.0, 300.0), 1.0);
+    let id = Id::of("list");
+    h.frame();
+    h.click_id(id.key(("row", 1u64)));
+    h.frame();
+    let head = h.rect(id.key(("head", 0u64))).unwrap();
+    assert!(head.y > 50.0, "at the bottom: {head:?}");
+
+    h.click(head.x + 50.0, head.y + head.h / 2.0);
+    h.frame();
+    assert_eq!(h.app().0.cursor(), Some(1), "a header keeps it");
+    h.click(head.x + 50.0, 10.0);
+    h.frame();
+    assert!(h.app().0.is_empty(), "the room above clears it");
+  }
+
   #[test]
   fn delete_asks_and_escape_clears() {
-    use crate::NamedKey as K;
-    use crate::harness::Harness;
+    use crate::{Harness, NamedKey as K};
     let mut h = Harness::new(Days::default(), Size::new(300.0, 300.0), 1.0);
     let none = Modifiers::empty();
     h.set_os(Os::Mac);
@@ -626,14 +514,14 @@ mod tests {
   impl crate::App for Plates {
     fn view(&mut self, ui: &mut Ui) {
       let head = |ui: &mut Ui, _: usize| ui.label("head");
-      let list = List::new(6, 20.0).sections(&[0, 3], 20.0, &head).list_style(ListStyle::Grouped);
-      list.selection(&mut self.sel).show(ui.id("list"), |_, _| {});
+      let list = List::new(6, 20.0).sections(&[0, 3], 20.0, &head).selection(&mut self.sel);
+      list.show(ui.list_style(&InsetGroupedListStyle).id("list"), |_, _| {});
     }
   }
 
   #[test]
   fn inset_grouped_rows_lie_on_a_plate_per_section() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Plates::default(), Size::new(300.0, 300.0), 1.0);
     let id = Id::of("list");
     let (row, head) = (|k: u64| id.key(("row", k)), |k: u64| id.key(("head", k)));
@@ -685,11 +573,11 @@ mod tests {
 
   #[test]
   fn a_press_near_the_end_finds_its_row_without_a_scan() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Counted::default(), Size::new(200.0, 200.0), 1.0);
     h.frame();
     h.rt.ui.store.raw::<ScrollState>(Id::of("list")).offset[1] = 1_999_000.0;
-    h.rt.redraw();
+    h.redraw();
     h.frame();
     let row = Id::of("list").key(("row", 99_955u64 * 7));
     let r = h.rect(row).expect("row 99955 built");
@@ -697,7 +585,7 @@ mod tests {
     h.app().calls.set(0);
     h.click(r.x + 5.0, r.y + 5.0);
     let calls = h.app().calls.get();
-    assert_eq!(h.focused(), Some(Id::of("list")));
+    assert_eq!(h.focus_id(), Some(Id::of("list")));
     assert!(calls < 100, "{calls} key calls for one press");
   }
 
@@ -755,7 +643,7 @@ mod tests {
   /// on a row's text, named for a tooltip, selects the row, Cmd-click adding it.
   #[test]
   fn a_click_on_a_rows_button_is_the_buttons_on_its_text_the_rows() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Buttons::default(), Size::new(200.0, 200.0), 1.0);
     h.frame();
     h.click_id(Id::of(("t", 1)));
@@ -776,7 +664,7 @@ mod tests {
 
   #[test]
   fn a_right_click_on_a_rows_element_is_the_rows_unless_it_has_a_menu() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Buttons::default(), Size::new(200.0, 200.0), 1.0);
     h.set_native_menus(true);
     h.frame();
@@ -803,11 +691,13 @@ mod tests {
   }
 
   /// Six rows 20 high in two sections under headers 30 high, each with a text, a button and a
-  /// disabled one; a box after the list. Scrolls in its 100 high.
+  /// disabled one; a box after the list. Scrolls in its 100 high; `tall`, 300 high, room under
+  /// the rows.
   #[derive(Default)]
   struct Ground {
     sel: Selection,
     clicks: usize,
+    tall: bool,
   }
 
   impl crate::App for Ground {
@@ -819,7 +709,7 @@ mod tests {
         clicks.set(clicks.get() + ui.id(("b", g)).button("B").clicked as usize);
         ui.disabled(true).id(("off", g)).button("Off");
       };
-      ui.col(Style::new().w(px(200.0)).h(px(100.0)), |ui| {
+      ui.col(Style::new().w(px(200.0)).h(px(if self.tall { 300.0 } else { 100.0 })), |ui| {
         let list = List::new(6, 20.0).sections(&[0, 3], 30.0, &head).multi();
         let list = list.selection(&mut self.sel).style(Style::new().grow());
         list.show(ui.id("list"), |ui, _| ui.label("row"));
@@ -829,12 +719,12 @@ mod tests {
     }
   }
 
-  /// As a table view on macOS: a plain press on a header, its text or the room beside it,
-  /// clears the selection; one with Cmd or Shift, on a header's button, enabled or not, on the
-  /// scrollbar or off the list keeps it.
+  /// As a table view on macOS: a plain press on the room under the rows clears the selection;
+  /// one on a header (its text, the room beside it, its button, enabled or not), with Cmd or
+  /// Shift, on the scrollbar or off the list keeps it, as a source list's group row does.
   #[test]
   fn a_press_on_the_lists_ground_clears_the_selection() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Ground::default(), Size::new(300.0, 300.0), 1.0);
     let id = Id::of("list");
     let row = |k: u64| id.key(("row", k));
@@ -869,12 +759,17 @@ mod tests {
     h.frame();
     assert_eq!(sorted(&h.app().sel), [1]);
 
-    // The room beside the header's text clears it; its text too.
+    // The room beside the header's text keeps it; its text too.
     h.click(x, y);
-    h.frame();
-    assert!(h.app().sel.is_empty());
-    pick(&mut h);
     h.click_id(Id::of(("t", 0)));
+    h.frame();
+    assert_eq!(sorted(&h.app().sel), [1]);
+
+    // The room under the rows clears it.
+    h.app_mut().tall = true;
+    h.frame();
+    let v = h.rect(id).unwrap();
+    h.click(v.x + 50.0, v.y + v.h - 10.0);
     h.frame();
     assert!(h.app().sel.is_empty());
   }
@@ -894,7 +789,7 @@ mod tests {
 
   #[test]
   fn a_list_with_no_menu_leaves_the_press_off_its_rows_to_its_parent() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Inside, Size::new(300.0, 300.0), 1.0);
     h.set_native_menus(true);
     h.frame();
@@ -914,7 +809,7 @@ mod tests {
       ui.col(Style::new().w(px(200.0)).h(px(100.0)), |ui| {
         let list = List::new(3, 20.0).selection(&mut self.sel).style(Style::new().grow());
         let list = list.row_style(Style::new().w(grow()).pad(8.0));
-        let list = if self.bare { list.unstyled() } else { list };
+        let ui = if self.bare { ui.list_style(&PlainListStyle) } else { ui };
         let inner = Style::new().w(px(10.0)).h(px(4.0));
         list.show(ui.id("list"), |ui, row| _ = ui.id(("in", row.index)).el(inner));
       });
@@ -924,7 +819,7 @@ mod tests {
   /// A row style's padding moves the row's content in.
   #[test]
   fn a_row_styles_padding_moves_the_content_in() {
-    use crate::harness::Harness;
+    use crate::Harness;
     let mut h = Harness::new(Bare::default(), Size::new(300.0, 300.0), 1.0);
     h.frame();
     let row = h.rect(Id::of("list").key(("row", 1u64))).unwrap();
@@ -932,14 +827,14 @@ mod tests {
     assert_eq!((inner.x - row.x, inner.y - row.y), (8.0, 8.0));
   }
 
-  /// Unstyled, a selected row keeps the list's ground for the app to paint.
+  /// Plain, a selected row keeps the list's ground for the app to paint.
   #[test]
-  fn unstyled_rows_leave_the_selection_to_the_app() {
-    use crate::harness::Harness;
+  fn plain_rows_leave_the_selection_to_the_app() {
+    use crate::Harness;
     let mut h = Harness::new(Bare::default(), Size::new(300.0, 300.0), 1.0);
     h.frame();
     let row = h.rect(Id::of("list").key(("row", 1u64))).unwrap();
-    // Styled, the selection fills the row; unstyled, the row shows the ground as a row below.
+    // Inset, the selection fills the row; plain, the row shows the ground as a row below.
     h.click_id(Id::of("list").key(("row", 1u64)));
     h.frame();
     let filled = h.render().pixel(row.x + 150.0, row.y + 10.0);
@@ -952,5 +847,199 @@ mod tests {
     assert_eq!(h.app().sel.cursor(), Some(1));
     assert_ne!(bare, filled);
     assert_eq!(bare, other);
+  }
+
+  /// Inset, as SwiftUI's on macOS: the selection 10 in from the row's sides, rounded, one fill
+  /// over two adjacent rows; the content 16 in.
+  #[test]
+  fn the_inset_selection_is_rounded_and_one_over_adjacent_rows() {
+    use crate::Harness;
+    struct Two(Selection);
+    impl crate::App for Two {
+      fn view(&mut self, ui: &mut Ui) {
+        ui.col(Style::new().w(px(200.0)).h(px(100.0)).bg([1.0; 4]), |ui| {
+          let list = List::new(3, 20.0).multi().selection(&mut self.0).style(Style::new().grow());
+          let inner = Style::new().w(px(10.0)).h(px(4.0));
+          list.show(ui.id("list"), |ui, row| _ = ui.id(("in", row.index)).el(inner));
+        });
+      }
+    }
+
+    let mut sel = Selection::default().multiple(true);
+    sel.select(0, 0);
+    sel.toggle(1, 1);
+    let mut h = Harness::new(Two(sel), Size::new(200.0, 100.0), 1.0);
+    h.frame();
+    let (row, inner) =
+      (h.rect(Id::of("list").key(("row", 0u64))).unwrap(), h.rect(Id::of(("in", 0))));
+    assert_eq!(inner.unwrap().x - row.x, 16.0);
+
+    let img = h.render();
+    let white = [255; 4];
+    let px = |x: f32, y: f32| img.pixel(row.x + x, row.y + y);
+    assert_eq!(px(5.0, 10.0), white, "outside the inset");
+    assert_ne!(px(12.0, 10.0), white, "filled");
+    assert_eq!(px(10.5, 0.5), white, "a rounded corner at the top");
+    assert_ne!(px(10.5, 20.0), white, "none where the two meet");
+    assert_eq!(px(10.5, 39.5), white, "one again at the bottom");
+  }
+
+  /// Content taller than its row overflows the inset fill, which keeps to the row.
+  #[test]
+  fn the_inset_selection_keeps_to_its_row() {
+    use crate::Harness;
+    struct Tall(Selection);
+    impl crate::App for Tall {
+      fn view(&mut self, ui: &mut Ui) {
+        ui.col(Style::new().w(px(200.0)).h(px(100.0)).bg([1.0; 4]), |ui| {
+          let list = List::new(3, 20.0).selection(&mut self.0).style(Style::new().grow());
+          let tall = Style::new().w(px(10.0)).h(px(30.0));
+          list.show(ui.id("list"), |ui, row| _ = ui.id(("in", row.index)).el(tall));
+        });
+      }
+    }
+
+    let mut sel = Selection::default();
+    sel.select(0, 0);
+    let mut h = Harness::new(Tall(sel), Size::new(200.0, 100.0), 1.0);
+    h.frame();
+    let row = |k: u64| h.rect(Id::of("list").key(("row", k))).unwrap();
+    let (r0, r1) = (row(0), row(1));
+    assert_eq!((r0.h, r1.y), (20.0, r0.y + 20.0));
+    assert_eq!(h.render().pixel(r1.x + 12.0, r1.y + 5.0), [255; 4], "no fill under row 1");
+  }
+
+  /// A row clipped inside its padding still is, the fill holding the padding.
+  #[test]
+  fn an_inset_row_clipped_inside_its_padding_still_is() {
+    use crate::Harness;
+    struct Clipped;
+    impl crate::App for Clipped {
+      fn view(&mut self, ui: &mut Ui) {
+        ui.col(Style::new().w(px(200.0)).h(px(100.0)).bg([1.0; 4]), |ui| {
+          let row = Style::new().pad(10.0).clip_content();
+          let list = List::new(2, 40.0).row_style(row).style(Style::new().grow());
+          let tall = Style::new().w(px(50.0)).h(px(40.0)).bg([0.0, 0.0, 0.0, 1.0]);
+          list.show(ui.id("list"), |ui, _| _ = ui.el(tall));
+        });
+      }
+    }
+
+    let mut h = Harness::new(Clipped, Size::new(200.0, 100.0), 1.0);
+    h.frame();
+    let row = h.rect(Id::of("list").key(("row", 0u64))).unwrap();
+    let img = h.render();
+    assert_eq!(img.pixel(row.x + 20.0, row.y + 20.0), [0, 0, 0, 255], "the content");
+    assert_eq!(img.pixel(row.x + 20.0, row.y + 35.0), [255; 4], "clipped in the padding");
+  }
+
+  /// The inset selection dims with a disabled list and fades with what holds it, as its rows do.
+  #[test]
+  fn the_inset_selection_fades_with_the_list() {
+    use crate::Harness;
+    struct Faded(Selection, bool, f32);
+    impl crate::App for Faded {
+      fn view(&mut self, ui: &mut Ui) {
+        ui.col(Style::new().w(px(200.0)).h(px(100.0)).bg([1.0; 4]), |ui| {
+          ui.col(Style::new().grow().opacity(self.2), |ui| {
+            let list = List::new(3, 20.0).selection(&mut self.0).style(Style::new().grow());
+            list.show(ui.disabled(self.1).id("list"), |ui, _| ui.label("row"));
+          });
+        });
+      }
+    }
+
+    let fill = |off: bool, opacity: f32| {
+      let mut sel = Selection::default();
+      sel.select(0, 0);
+      let mut h = Harness::new(Faded(sel, off, opacity), Size::new(200.0, 100.0), 1.0);
+      h.frame();
+      let row = h.rect(Id::of("list").key(("row", 0u64))).unwrap();
+      h.render().pixel(row.x + 12.0, row.y + 10.0)
+    };
+    let shown = fill(false, 1.0);
+    for faded in [fill(true, 1.0), fill(false, 0.4)] {
+      assert!(faded[0] > shown[0] && faded[2] > shown[2], "{faded:?} lighter than {shown:?}");
+    }
+  }
+
+  /// The selection's row as a text above the list, which reads it before the list changes it.
+  #[derive(Default)]
+  struct Above {
+    sel: Selection,
+    shown: Option<u64>,
+  }
+
+  impl crate::App for Above {
+    fn view(&mut self, ui: &mut Ui) {
+      self.shown = self.sel.cursor();
+      ui.col(Style::new().w(px(200.0)).h(px(100.0)), |ui| {
+        let list = List::new(3, 20.0).selection(&mut self.sel).style(Style::new().grow());
+        list.show(ui.id("list"), |ui, _| ui.label("row"));
+      });
+    }
+  }
+
+  /// A press that changes the selection asks for the next frame: what the view built before the
+  /// list catches up while the button is still held.
+  #[test]
+  fn a_changed_selection_shows_in_the_next_frame() {
+    use crate::Harness;
+    let mut h = Harness::new(Above::default(), Size::new(300.0, 300.0), 1.0);
+    h.frame();
+    // Focused by a first click, so the press changes only the selection.
+    h.click_id(Id::of("list").key(("row", 0u64)));
+    h.wait(Duration::from_millis(500));
+    let row = h.rect(Id::of("list").key(("row", 1u64))).unwrap();
+    let (x, y) = (row.x + 20.0, row.y + 10.0);
+    h.move_to(x, y);
+    h.wait(Duration::from_millis(50));
+    h.press(x, y);
+    h.wait(Duration::from_millis(50));
+    assert_eq!((h.app().sel.cursor(), h.app().shown), (Some(1), Some(1)));
+  }
+
+  /// A list of 100 rows 20 high in a box 200 high, asking for row `.0` at anchor `.1` next.
+  struct Anchored(Option<(usize, Option<UnitPoint>)>, Selection);
+
+  impl crate::App for Anchored {
+    fn view(&mut self, ui: &mut Ui) {
+      if let Some((i, anchor)) = self.0.take() {
+        ui.reveal_row(Id::of("list"), i, anchor);
+      }
+
+      ui.col(Style::new().w(px(200.0)).h(px(200.0)), |ui| {
+        let list = List::new(100, 20.0).selection(&mut self.1).style(Style::new().grow());
+        list.show(ui.id("list"), |ui, _| ui.label("row"));
+      });
+    }
+  }
+
+  /// A row asked at an anchor lies there: its top at the list's top, its middle on the middle,
+  /// its end at the end; with none, the least that shows it; near the ends, as far as they go.
+  #[test]
+  fn a_row_is_revealed_at_its_anchor() {
+    use crate::Harness;
+    let (top, center, bottom) = (UnitPoint::TOP, UnitPoint::CENTER, UnitPoint::BOTTOM);
+    let cases = [
+      (50, Some(top), 0.0),
+      (50, Some(center), 90.0),
+      (50, Some(bottom), 180.0),
+      (50, None, 180.0),
+      (99, Some(top), 180.0),
+      (1, Some(bottom), 20.0),
+    ];
+    for (i, anchor, want) in cases {
+      let mut h = Harness::new(Anchored(None, Selection::default()), Size::new(300.0, 300.0), 1.0);
+      h.frame();
+      h.app_mut().0 = Some((i, anchor));
+      h.redraw();
+      h.frame();
+      h.frame();
+
+      let list = h.rect(Id::of("list")).unwrap();
+      let r = h.rect(Id::of("list").key(("row", i as u64))).expect("built");
+      assert_eq!(r.y - list.y, want, "row {i} at {anchor:?}");
+    }
   }
 }

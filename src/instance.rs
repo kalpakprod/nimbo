@@ -1,10 +1,13 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
 //! One instance of the app: the first launch holds a lock in its folder while it runs and takes
-//! one-line commands from other processes (a second launch's [OPEN], an uninstaller's [QUIT],
-//! the app's own); a second launch finds it, sends what it wanted and ends.
+//! one-line messages from other processes (a second launch's [OPEN], an uninstaller's [QUIT],
+//! the app's own); a second launch finds it, sends what it wanted and ends. Its [OPEN] carries
+//! what its command line opens the app with ([crate::open::OPEN_ARG]), which reaches
+//! [Main::on_open] in the instance: how a document or a link opened on Windows and Linux, which
+//! start a process for each, reaches the app that runs.
 //!
-//! | | the lock | where commands come |
+//! | | the lock | where messages come |
 //! |---|---|---|
 //! | macOS | `instance.lock` in the folder | a Unix socket, `$TMPDIR/nimbo-<hash>.sock` |
 //! | Linux | the same | a Unix socket, `$XDG_RUNTIME_DIR/nimbo-<hash>.sock` |
@@ -19,8 +22,7 @@
 //! use nimbo::instance::{self, Claim};
 //! use nimbo::{AppInfo, Presence};
 //!
-//! const INFO: AppInfo =
-//!   AppInfo { id: "com.example.app", name: "App", presence: Presence::Regular };
+//! const INFO: AppInfo = AppInfo::new("com.example.app", "App");
 //! let instance = match instance::claim(&INFO) {
 //!   Ok(Claim::Primary(instance)) => Some(instance),
 //!   Ok(Claim::Running) => return instance::send(&INFO, instance::OPEN).unwrap_or_default(),
@@ -30,9 +32,9 @@
 //! nimbo::app(INFO, |main| {
 //!   // A second launch's "open" runs this, as a reopen from the Dock does.
 //!   main.on_reopen(|_main| { /* show the settings */ });
-//!   // "quit" quits after the handler; the app's own commands come here.
+//!   // "quit" quits after the handler; the app's own messages come here.
 //!   if let Some(instance) = instance {
-//!     _ = main.serve(instance, |_main, cmd| eprintln!("command: {}", cmd.name));
+//!     _ = main.serve(instance, |_main, msg| eprintln!("message: {}", msg.name));
 //!   }
 //! });
 //! ```
@@ -48,10 +50,12 @@ use std::time::{Duration, Instant};
 
 #[cfg(doc)]
 use crate::Main;
+use crate::open::{self, Opened};
 use crate::platform::instance as imp;
 use crate::{AppInfo, paths};
 
-/// Shows the app: what a second launch sends. [Main::serve] runs [Main::on_reopen]'s hook for it.
+/// Shows the app: what a second launch sends. [Main::serve] runs [Main::on_reopen]'s hook for it,
+/// or [Main::on_open]'s with what the launch's command line opens.
 pub const OPEN: &str = "open";
 /// Quits the app, for [quit_and_wait]: [Main::serve] runs [Main::quit] after the app's handler.
 pub const QUIT: &str = "quit";
@@ -61,13 +65,14 @@ const LOCK: &str = "instance.lock";
 /// How long [send_in] may take: the instance may still be starting, and on Windows the pipe
 /// may serve another sender, then the instance reads the line.
 const SEND_WAIT: Duration = Duration::from_secs(3);
-/// How long a sender tries while the lock is held but nothing takes the command: an instance
+/// How long a sender tries while the lock is held but nothing takes the message: an instance
 /// that started at the same time has yet to listen.
 const STARTING: Duration = Duration::from_secs(1);
 /// How long a sender may take to send its line.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(1);
-/// The longest line taken: a command and an activation token.
-pub(crate) const MAX_LINE: usize = 1024;
+/// The longest line taken: a message, an activation token and what it opens. A launch's longer
+/// list goes in several.
+pub(crate) const MAX_LINE: usize = 64 * 1024;
 
 /// What [claim] found.
 pub enum Claim {
@@ -77,62 +82,88 @@ pub enum Claim {
   Running,
 }
 
-/// The app's one instance: its lock and the place commands come to, let go when dropped.
+/// The app's one instance: its lock and the place messages come to, let go when dropped.
 pub struct Instance(imp::Server);
 
 impl Instance {
-  /// Calls `on` with each command, on a thread of its own; once.
-  pub(crate) fn listen(&mut self, on: impl Fn(Command) + Send + 'static) -> io::Result<()> {
+  /// Calls `on` with each message, on a thread of its own; once.
+  pub(crate) fn listen(&mut self, on: impl Fn(Message) + Send + 'static) -> io::Result<()> {
     self.0.serve(move |line| {
-      if let Some(cmd) = Command::parse(line) {
+      if let Some(cmd) = Message::parse(line) {
         on(cmd);
       }
     })
   }
 }
 
-/// A command from another process, sent as one line: `<name>`, or `<name>\t<token>`, neither
+/// A message from another process, sent as one line: `<name>`, `<name>\t<token>`, or with what
+/// it opens after them as URIs, `<name>\t<token>\t<uri>\t<uri>` (the token may be empty), none
 /// with a tab or a line break in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Command {
+#[non_exhaustive]
+pub struct Message {
   /// What it asks: [OPEN], [QUIT] or the app's own.
   pub name: String,
   /// The desktop's activation token the sender was started with (`XDG_ACTIVATION_TOKEN` on
   /// Wayland, `DESKTOP_STARTUP_ID` on X11), which lets a window come to the front for it: while
   /// [Main::serve]'s handler runs, [Main::open] and [crate::Window::front] use it (Linux).
   pub token: Option<String>,
+  /// What [OPEN] opens ([Main::on_open]).
+  pub(crate) opened: Vec<Opened>,
 }
 
-impl Command {
-  /// `name` sent by this process, with the token it was started with.
+impl Message {
+  /// `name` sent by this process, with the token it was started with; [OPEN] with what its
+  /// command line opens.
   fn new(name: &str) -> Self {
     let env = |k| std::env::var(k).ok().filter(|t: &String| !t.is_empty());
     let token = env("XDG_ACTIVATION_TOKEN").or_else(|| env("DESKTOP_STARTUP_ID"));
-    Self { name: name.into(), token }
+    let opened = if name == OPEN { open::args(std::env::args_os()) } else { Vec::new() };
+    Self { name: name.into(), token, opened }
   }
 
-  /// The line sent; `None` when the name can't be one. A token that can't be, or makes the line
-  /// too long, is left out.
-  fn line(&self) -> Option<String> {
+  /// The lines sent, one unless what it opens takes more; `None` when the name can't be one. A
+  /// token that can't be, or makes the line too long, is left out, and so is an item that alone
+  /// would.
+  fn lines(&self) -> Option<Vec<String>> {
     let plain = |s: &str| !s.trim().is_empty() && !s.contains(['\t', '\n', '\r']);
     if !plain(&self.name) || self.name.len() >= MAX_LINE {
       return None;
     }
 
     let fits = |t: &&str| plain(t) && self.name.len() + t.len() + 2 <= MAX_LINE;
-    Some(match self.token.as_deref().filter(fits) {
-      Some(token) => format!("{}\t{token}\n", self.name),
-      None => format!("{}\n", self.name),
-    })
+    // The token's place, empty without one.
+    let head = format!("{}\t{}", self.name, self.token.as_deref().filter(fits).unwrap_or_default());
+    let uris = self.opened.iter().filter_map(Opened::to_uri);
+    // `\t` and the line break after the head.
+    let uris = uris.filter(|u| head.len() + u.len() + 2 <= MAX_LINE);
+    let (mut lines, mut line) = (Vec::new(), head.clone());
+    for uri in uris {
+      if line.len() + uri.len() + 2 > MAX_LINE {
+        lines.push(line + "\n");
+        line = head.clone();
+      }
+
+      line = line + "\t" + &uri;
+    }
+
+    // A bare message as it was: `open`, `open\t<token>`.
+    if line == head {
+      line = head.trim_end_matches('\t').into();
+    }
+
+    lines.push(line + "\n");
+    Some(lines)
   }
 
   /// The first line of what was read, its line break optional.
   fn parse(read: &str) -> Option<Self> {
     let line = read.lines().next().unwrap_or_default();
-    let (name, token) = line.split_once('\t').map_or((line, None), |(n, t)| (n, Some(t)));
-    let token = token.filter(|t| !t.is_empty() && !t.contains('\t')).map(String::from);
-    let name = name.trim();
-    (!name.is_empty()).then(|| Self { name: name.into(), token })
+    let mut fields = line.split('\t');
+    let name = fields.next().unwrap_or_default().trim();
+    let token = fields.next().filter(|t| !t.is_empty()).map(String::from);
+    let opened = fields.filter(|u| !u.is_empty()).map(Opened::uri).collect();
+    (!name.is_empty()).then(|| Self { name: name.into(), token, opened })
   }
 }
 
@@ -145,7 +176,7 @@ pub fn claim(app: &AppInfo) -> io::Result<Claim> {
 }
 
 /// Becomes the instance for the folder `dir`, which exists, unless another process is: the lock
-/// `instance.lock` in it, and the place commands come to.
+/// `instance.lock` in it, and the place messages come to.
 pub fn claim_in(dir: &Path) -> io::Result<Claim> {
   let lock = imp::lock_file(&dir.join(LOCK))?;
   match lock.try_lock() {
@@ -155,37 +186,40 @@ pub fn claim_in(dir: &Path) -> io::Result<Claim> {
   }
 }
 
-/// Sends the command `name` to the app's instance: [send_in] its data folder.
+/// Sends the message `name` to the app's instance: [send_in] its data folder.
 pub fn send(app: &AppInfo, name: &str) -> io::Result<()> {
   send_in(&paths::data_dir(app.id), name)
 }
 
-/// Sends the command `name` to the instance for `dir`, with this process's activation token
-/// ([Command::token]), within 3 s: an instance that holds the lock but doesn't listen yet (it
+/// Sends the message `name` to the instance for `dir`, with this process's activation token
+/// ([Message::token]), within 3 s: an instance that holds the lock but doesn't listen yet (it
 /// started at the same time) is given a second; `Err` when none runs. On Windows it waits until
 /// the instance has read it, and lets it come to the front: this process, in front, allows it.
 pub fn send_in(dir: &Path, name: &str) -> io::Result<()> {
-  deliver(dir, &Command::new(name), Instant::now() + SEND_WAIT)
+  deliver(dir, &Message::new(name), Instant::now() + SEND_WAIT)
 }
 
-/// Sends `cmd` by `deadline`, tried again for up to [STARTING] while nothing takes it but an
-/// instance holds the lock.
-fn deliver(dir: &Path, cmd: &Command, deadline: Instant) -> io::Result<()> {
+/// Sends `cmd` by `deadline`, a line at a time, tried again for up to [STARTING] while nothing
+/// takes it but an instance holds the lock.
+fn deliver(dir: &Path, cmd: &Message, deadline: Instant) -> io::Result<()> {
   let bad = || io::Error::new(ErrorKind::InvalidInput, "a command is one line without tabs");
-  let line = cmd.line().ok_or_else(bad)?;
   let retry = deadline.min(Instant::now() + STARTING);
-  loop {
-    match imp::send(dir, &line, deadline) {
-      Err(e)
-        if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
-          && Instant::now() < retry
-          && running(dir).unwrap_or(false) =>
-      {
-        thread::sleep(Duration::from_millis(20));
+  for line in cmd.lines().ok_or_else(bad)? {
+    loop {
+      match imp::send(dir, &line, deadline) {
+        Err(e)
+          if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)
+            && Instant::now() < retry
+            && running(dir).unwrap_or(false) =>
+        {
+          thread::sleep(Duration::from_millis(20));
+        }
+        sent => break sent?,
       }
-      sent => return sent,
     }
   }
+
+  Ok(())
 }
 
 /// Asks the app's instance to quit ([QUIT]) and waits up to `timeout` for its lock:
@@ -208,7 +242,7 @@ pub fn quit_and_wait_in(dir: &Path, timeout: Duration) -> io::Result<()> {
 
     if !asked {
       asked = true;
-      _ = deliver(dir, &Command::new(QUIT), deadline);
+      _ = deliver(dir, &Message::new(QUIT), deadline);
     }
 
     thread::sleep(Duration::from_millis(20));
@@ -258,12 +292,12 @@ pub(crate) fn read_polled(
       continue;
     }
 
-    let mut buf = [0u8; MAX_LINE];
-    let Some(n) = read(&mut buf[..waiting.min(MAX_LINE - line.len())]) else { break };
+    let mut buf = [0u8; 4096];
+    let Some(n) = read(&mut buf[..waiting.min(4096).min(MAX_LINE - line.len())]) else { break };
     line.extend_from_slice(&buf[..n]);
   }
 
-  // The first line alone: what comes after is not the command's.
+  // The first line alone: what comes after is not the message's.
   line.truncate(line.iter().position(|&b| b == b'\n').map_or(line.len(), |i| i + 1));
   String::from_utf8(line).ok()
 }
@@ -295,8 +329,8 @@ mod tests {
     }
   }
 
-  /// The instance for `dir`, its commands sent to the receiver.
-  fn serve(dir: &Path) -> (Instance, mpsc::Receiver<Command>) {
+  /// The instance for `dir`, its messages sent to the receiver.
+  fn serve(dir: &Path) -> (Instance, mpsc::Receiver<Message>) {
     let Ok(Claim::Primary(mut instance)) = claim_in(dir) else {
       panic!("{} is taken", dir.display())
     };
@@ -305,7 +339,7 @@ mod tests {
     (instance, rx)
   }
 
-  fn recv(rx: &mpsc::Receiver<Command>) -> Command {
+  fn recv(rx: &mpsc::Receiver<Message>) -> Message {
     rx.recv_timeout(Duration::from_secs(2)).unwrap()
   }
 
@@ -325,8 +359,8 @@ mod tests {
   fn commands_come_with_their_token() {
     let dir = Dir::new("send");
     let (instance, rx) = serve(&dir.0);
-    let open =
-      Command { name: OPEN.into(), token: Some("gnome-shell/App/1234-1-host_TIME42".into()) };
+    let token = Some("gnome-shell/App/1234-1-host_TIME42".into());
+    let open = Message { name: OPEN.into(), token, opened: vec![Opened::Url("myapp://a".into())] };
     deliver(&dir.0, &open, Instant::now() + SEND_WAIT).unwrap();
     assert_eq!(recv(&rx), open);
     send_in(&dir.0, "show settings").unwrap();
@@ -424,26 +458,27 @@ mod tests {
 
   #[test]
   fn lines_round_trip() {
-    let cmd = |name: &str, token: Option<&str>| Command {
+    let cmd = |name: &str, token: Option<&str>| Message {
       name: name.into(),
       token: token.map(String::from),
+      opened: Vec::new(),
     };
-    let line = |c: &Command| c.line();
+    let line = |c: &Message| c.lines().map(|l| l.concat());
     for c in
       [cmd("open", None), cmd("open", Some("x11-123_TIME9")), cmd("show settings", Some("t"))]
     {
       let l = line(&c).unwrap();
       assert!(l.ends_with('\n') && l.matches('\n').count() == 1, "{l:?}");
-      assert_eq!(Command::parse(&l), Some(c.clone()));
+      assert_eq!(Message::parse(&l), Some(c.clone()));
     }
 
     assert_eq!(line(&cmd("open", Some("t"))).unwrap(), "open\tt\n");
-    assert_eq!(Command::parse("open\r\n"), Some(cmd("open", None)), "a Windows line");
-    assert_eq!(Command::parse(" quit "), Some(cmd("quit", None)), "no line break");
-    assert_eq!(Command::parse("open\t"), Some(cmd("open", None)));
-    assert_eq!(Command::parse("open\tt\nmore\n"), Some(cmd("open", Some("t"))), "the first line");
+    assert_eq!(Message::parse("open\r\n"), Some(cmd("open", None)), "a Windows line");
+    assert_eq!(Message::parse(" quit "), Some(cmd("quit", None)), "no line break");
+    assert_eq!(Message::parse("open\t"), Some(cmd("open", None)));
+    assert_eq!(Message::parse("open\tt\nmore\n"), Some(cmd("open", Some("t"))), "the first line");
     for bad in ["", "\n", "\tt\n", " \n"] {
-      assert_eq!(Command::parse(bad), None, "{bad:?}");
+      assert_eq!(Message::parse(bad), None, "{bad:?}");
     }
 
     for bad in ["", " ", "a\tb", "a\nb", "a\rb", &"x".repeat(MAX_LINE)] {
@@ -455,6 +490,37 @@ mod tests {
     for token in ["a\tb", "a\nb", "", long.as_str()] {
       assert_eq!(line(&cmd("open", Some(token))).unwrap(), "open\n", "{token:?}");
     }
+  }
+
+  /// What an [OPEN] opens goes after its token, the token's place kept empty without one; a list
+  /// too long for a line goes in several, each with the name and token, and an item too long
+  /// for any is left out.
+  #[test]
+  fn what_it_opens_comes_in_lines() {
+    let file = std::env::temp_dir().join("a\tb\nc.txt");
+    let url = Opened::Url("myapp://chat/7".into());
+    let open = |token: Option<&str>, opened: Vec<Opened>| Message {
+      name: OPEN.into(),
+      token: token.map(String::from),
+      opened,
+    };
+    let both = vec![url.clone(), Opened::File(file.clone())];
+    let m = open(None, both.clone());
+    let lines = m.lines().unwrap();
+    assert!(lines.len() == 1 && lines[0].starts_with("open\t\tmyapp://chat/7\tfile://"));
+    assert_eq!(lines[0].matches(['\t', '\n']).count(), 4, "the file's escaped: {lines:?}");
+    assert_eq!(Message::parse(&lines[0]), Some(m));
+    let m = open(Some("t"), both);
+    assert_eq!(Message::parse(&m.lines().unwrap()[0]), Some(m));
+
+    let long = |c: char| Opened::Url(format!("myapp://{}", c.to_string().repeat(MAX_LINE / 3)));
+    let too_long = Opened::Url(format!("myapp://{}", "x".repeat(MAX_LINE)));
+    let lines = open(Some("t"), vec![long('a'), too_long, long('b'), long('c'), url]).lines();
+    let lines = lines.unwrap();
+    assert!(lines.iter().all(|l| l.len() <= MAX_LINE && l.starts_with("open\tt\t")), "{lines:?}");
+    let got: Vec<_> = lines.iter().flat_map(|l| Message::parse(l).unwrap().opened).collect();
+    assert_eq!(got, [long('a'), long('b'), long('c'), Opened::Url("myapp://chat/7".into())]);
+    assert_eq!(lines.len(), 2);
   }
 
   /// Windows' pipe as a fake: the line in pieces as they come, a sender that sends nothing, one

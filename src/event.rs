@@ -8,14 +8,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use keyboard_types::{Code, Modifiers};
-
 use crate::geom::{Color, Point};
 use crate::keys::{Command, KeyEvent};
 use crate::system::Change;
 use crate::ui::{Action, Id, Role};
+use crate::window::WindowState;
+use crate::{Code, Modifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MouseButton {
   Left,
   Right,
@@ -25,6 +26,7 @@ pub enum MouseButton {
 
 /// A gesture phase, as AppKit reports it for trackpad scrolls and their momentum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Phase {
   /// A mouse wheel, or no gesture.
   #[default]
@@ -80,7 +82,7 @@ pub enum Event {
   /// Modifier keys changed.
   Mods(Modifiers),
   /// A modifier key went down or up, by its place ([Code::AltRight], [Code::Fn]): what a
-  /// shortcut recorder needs to take one alone (`right_option`). After the [Event::Mods] it
+  /// hotkey recorder needs to take one alone (`right_option`). After the [Event::Mods] it
   /// changed; to the focused element first ([crate::Ui::modifier_key]), then the app. Autorepeats
   /// send none.
   Modifier {
@@ -96,10 +98,15 @@ pub enum Event {
   },
   /// The window became or stopped being the key window.
   Focus(bool),
+  /// The window moved or resized, was minimized, zoomed or taken into full screen, or back: its
+  /// state now ([crate::WindowControl::state]), also once as it opens. The runtime drops
+  /// repeats; a view that read the state is drawn again, as is one whose app used the event.
+  Window(WindowState),
   /// An input method composing or committing text, for the focused text field.
   Ime(Ime),
   /// The OS's light or dark setting or accent colour changed, or is first known (before the
-  /// first frame): the theme follows it unless the app set one (`Ui::set_theme`).
+  /// first frame), or the app chose its light or dark ([crate::Main::set_color_scheme]): the
+  /// theme follows it unless the app set one (`Ui::set_theme`).
   Appearance(Appearance),
   /// A change in the system the app watches ([crate::Main::watch]), to read again
   /// ([crate::system]); redraws when the app uses it.
@@ -117,9 +124,19 @@ pub enum Event {
     pos: Point,
     paths: Vec<PathBuf>,
   },
-  /// The file picked in the panel the window asked for ([crate::Ui::file_dialog]); `None` when
+  /// The files or folders picked in the panel the window asked for ([crate::Ui::file_dialog]),
+  /// in the panel's order: one unless it picks several ([crate::FileDialog::multiple]); none when
   /// cancelled.
-  FileDialog(Option<PathBuf>),
+  FileDialog(Vec<PathBuf>),
+  /// The system alert `on` asked for closed ([crate::Alert::show]): with the button of that
+  /// number in its [crate::Alert::buttons], or with none (`None`: Escape, an alert that couldn't
+  /// show), the check box on or off. Delivered to `on` in a view pass, then to the app when no
+  /// view took it.
+  Alert {
+    on: Id,
+    button: Option<usize>,
+    suppressed: bool,
+  },
   /// The item chosen in the context menu of `on` the platform showed ([crate::Ui::native_menu]),
   /// by its action's number ([crate::Menu]); `None` when dismissed. Delivered to `on` in a view
   /// pass, then to the app when no view took it.
@@ -175,9 +192,10 @@ impl std::str::FromStr for ColorScheme {
   }
 }
 
-/// The OS's look: its [ColorScheme], and the accent colour the user picked, if the OS has one
-/// ([crate::platform::appearance]).
+/// The OS's look: its [ColorScheme] (the app's once it chose one, [crate::Main::set_color_scheme]),
+/// and the accent colour the user picked, if the OS has one ([crate::Ui::appearance]).
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Appearance {
   pub scheme: ColorScheme,
   /// sRGB; `None` where the OS has none or the user left it to apps (macOS Multicolor).
@@ -193,6 +211,7 @@ impl Appearance {
 /// IMM32, GTK's input method context). Ranges are UTF-16 code units of the field's text, as
 /// AppKit and IMM32 count.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ime {
   /// Shows `text` as marked text (the composition: underlined at the caret, not yet part of the
   /// value) in place of the marked text, or `replace` (a range of the field's text), or the

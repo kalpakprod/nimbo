@@ -8,27 +8,33 @@
 //! (`queue_draw_area`), which paints them in its frame.
 //!
 //! Frames follow the GdkFrameClock: while the runtime wants frames a tick callback asks for the
-//! layout phase, and the frame is built after GTK's layout, at the size it just gave the area,
-//! so a live resize never stretches. Nothing runs while idle or minimized: timers are GLib
-//! timeouts, a wake from another thread an idle source. Input is in [input] (keys in [keys]),
-//! light or dark and the languages in [settings], the text stack in [text] (fontconfig, FreeType,
-//! HarfBuzz), overlays in [overlay], file panels and drops in [files], context menus in
-//! [app::gtk_menu]. GTK 3 scales by whole numbers only; the desktop's text scale zooms all we
-//! draw on top of that, fractionally ([settings::zoom]): points are GTK's units over it.
+//! layout phase, and the frame is built after GTK's layout, at the size it just gave the area, so a
+//! live resize never stretches. Nothing runs while idle or minimized: timers are GLib timeouts, a
+//! wake from another thread an idle source. Input is in [input] (keys in [keys]), light or dark and
+//! the languages in [settings], the text stack in [text] (fontconfig, FreeType, HarfBuzz), overlays
+//! in [overlay], tray windows in [panel], file panels and drops in [files], alerts in [alert], the
+//! clipboard in [clipboard], context menus in [app::gtk_menu]. GTK 3 scales by whole numbers only;
+//! the desktop's text scale zooms all we draw on top of that, fractionally ([settings::zoom]):
+//! points are GTK's units over it.
 //!
 //! Windows open and close on demand while GTK's main loop runs ([app] has the loop, the tray,
 //! the hotkeys and launch at login): each callback carries its window's id, set as the current
 //! window for [with] while it runs.
 
+mod alert;
 mod app;
+mod clipboard;
+mod control;
 mod dbus;
 mod display;
 mod dl;
+mod drag;
 mod files;
 pub mod image;
 mod input;
 mod keys;
 mod overlay;
+mod panel;
 mod settings;
 pub mod text;
 
@@ -40,14 +46,16 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use self::app::{
-  activity, autostart, desktop, focus, hardware, hotkey, input_source, open, paste, post, shell,
-  tray, uninstall,
+  activity, autostart, desktop, focus, hardware, hotkey, input_source, keychain, open, os_version,
+  paste, post, shell, spell, tray, uninstall,
 };
+use self::clipboard::Clip;
+pub use self::clipboard::clipboard;
 use self::dl::{Lib, fns};
 use self::input::Input;
-pub use self::settings::{appearance, languages};
+pub use self::settings::{appearance, clock, date_pattern, languages, utc_offset};
 use super::points;
-use crate::app::{App, Clipboard, Clock, Event, Runtime};
+use crate::app::{App, Clock, Event, Runtime};
 use crate::cpu::Renderer;
 use crate::scene::{Point, Size};
 use crate::shell::token as activation_token;
@@ -137,8 +145,8 @@ fns!(Gtk {
   fn gdk_notify_startup_complete();
   fn gdk_notify_startup_complete_with_id(id: S);
   fn gtk_window_is_active(w: P) -> c_int;
+  fn gtk_window_set_urgency_hint(w: P, on: c_int);
   fn gtk_widget_destroy(w: P);
-  fn gtk_dialog_run(d: P) -> c_int;
   fn gtk_widget_hide(w: P);
   fn gtk_widget_queue_draw_area(w: P, x: c_int, y: c_int, width: c_int, height: c_int);
   fn gtk_widget_add_tick_callback(w: P, cb: Fp, data: P, free: Fp) -> c_uint;
@@ -190,6 +198,14 @@ unsafe fn connect_id(obj: P, signal: &CStr, cb: Fp, flags: c_int, id: u64) -> c_
   unsafe { (gtk().g_signal_connect_data)(obj, signal.as_ptr(), cb, data, null(), flags) }
 }
 
+/// The emoji picker ([crate::character_palette]): none. GTK 3's emoji chooser belongs to its own
+/// text widgets (GtkEntry's and GtkTextView's `insert-emoji`), not to a view of an app's own;
+/// IBus's emoji typing (Ctrl+Shift+E) reaches a field through the input method as any
+/// composition does, but no call opens it.
+pub fn character_palette() -> Result<(), String> {
+  Err("GTK 3 has no emoji picker for a view of an app's own".into())
+}
+
 /// The performance cores: Intel hybrid CPUs list theirs in `/sys/devices/cpu_core/cpus`
 /// (`0-7`); elsewhere `None`, all cores alike.
 pub fn perf_cores() -> Option<usize> {
@@ -214,6 +230,10 @@ struct Win {
   renderer: Renderer,
   window: P,
   area: P,
+  /// The box holding the area and the menu bar over it ([app::bar]), null for an overlay or a tray
+  /// window, and the bar, null for none.
+  column: P,
+  bar: P,
   /// The frame shown, a cairo image surface, also in the window's [Slot]: painted even while
   /// the window is busy.
   surface: Rc<Cell<P>>,
@@ -227,10 +247,14 @@ struct Win {
   next_tick: i64,
   /// The GLib timeout for the runtime's next timer, and when it fires.
   timer: Option<(c_uint, Instant)>,
-  /// The user can resize it ([Config::resizable]) down to `min`, which a size the app asks for
-  /// lowers.
+  /// The user can resize it ([Config::resizable]) between `min` and `max`, which a size the app
+  /// asks for widens ([control]).
   resizable: bool,
   min: Size,
+  max: Option<Size>,
+  /// What GTK draws around the area, in its pixels: its title bar and, on Wayland, the shadow,
+  /// which GTK's largest size takes in ([Win::limit]).
+  edge: [c_int; 2],
   /// The zoom its points are at ([settings::zoom]): the desktop's, from the next [Win::fit]
   /// after it changed.
   zoom: f32,
@@ -414,10 +438,14 @@ fn open(cfg: &Config, app: Box<dyn App>) -> Result<u64, std::ffi::NulError> {
   let [w, h] = gtk_px(size, zoom);
   // SAFETY: GTK's calls, on the thread that runs its loop; each callback has its signal's
   // signature.
-  let (window, area) = unsafe {
+  let (window, area, column, bar) = unsafe {
     let window = (g.gtk_window_new)(cfg.overlay.map_or(WINDOW_TOPLEVEL, |_| overlay::kind()));
     if let Some(anchor) = cfg.overlay {
       overlay::setup(window, anchor, zoom);
+    }
+
+    if let Some(icon) = cfg.tray {
+      panel::setup(window, id, icon);
     }
 
     let area = (g.gtk_drawing_area_new)();
@@ -431,9 +459,19 @@ fn open(cfg: &Config, app: Box<dyn App>) -> Result<u64, std::ffi::NulError> {
       (g.g_object_unref)(pixbuf);
     }
 
+    // A window's area in a box under the menu bar; an overlay's or a tray window's alone.
+    let column = match cfg.overlay.is_some() || cfg.tray.is_some() {
+      true => {
+        (g.gtk_container_add)(window, area);
+        null_mut()
+      }
+      false => app::bar::wrap(window, area),
+    };
+
+    let bar = if column.is_null() { null_mut() } else { app::bar::put(id, column, null_mut()) };
     match cfg.resizable {
       true => {
-        (g.gtk_window_set_default_size)(window, w, h);
+        (g.gtk_window_set_default_size)(window, w, h + app::bar::height(bar));
         let [mw, mh] = gtk_px(min, zoom);
         (g.gtk_widget_set_size_request)(area, mw, mh);
       }
@@ -445,19 +483,22 @@ fn open(cfg: &Config, app: Box<dyn App>) -> Result<u64, std::ffi::NulError> {
 
     (g.gtk_widget_set_can_focus)(area, TRUE);
     (g.gtk_widget_add_events)(area, input::EVENTS);
-    (g.gtk_container_add)(window, area);
     (g.gtk_widget_grab_focus)(area);
     connect_id(window, c"delete-event", on_delete as Fp, 0, id);
-    connect_id(window, c"window-state-event", on_state as Fp, 0, id);
+    connect_id(window, c"window-state-event", control::on_changed as Fp, 0, id);
+    connect_id(window, c"configure-event", control::on_changed as Fp, 0, id);
+    connect_id(area, c"size-allocate", control::on_changed as Fp, 0, id);
     connect_id(area, c"draw", on_draw as Fp, 0, id);
     connect_id(area, c"event", on_event as Fp, 0, id);
     files::dest(area, id);
-    (window, area)
+    drag::source(area, id);
+    (window, area, column, bar)
   };
 
   let clip = Box::new(Clip(unsafe { (g.gtk_clipboard_get)(CLIPBOARD) }));
   let mut rt = Runtime::new(app, size, 1.0, Clock::real(), clip);
   rt.set_native_menus(true);
+  rt.set_spell_checker(spell::checker);
   let mut renderer = Renderer::new();
   renderer.transparent = cfg.overlay.is_some();
   rt.event(Event::Appearance(appearance()));
@@ -473,6 +514,8 @@ fn open(cfg: &Config, app: Box<dyn App>) -> Result<u64, std::ffi::NulError> {
     renderer,
     window,
     area,
+    column,
+    bar,
     surface: surface.clone(),
     tiles: Vec::new(),
     shown: (0, 0),
@@ -482,6 +525,8 @@ fn open(cfg: &Config, app: Box<dyn App>) -> Result<u64, std::ffi::NulError> {
     timer: None,
     resizable: cfg.resizable,
     min,
+    max: cfg.max(),
+    edge: [0, 0],
     zoom,
     overlay: cfg.overlay,
     input: Input::new(id),
@@ -495,6 +540,13 @@ fn open(cfg: &Config, app: Box<dyn App>) -> Result<u64, std::ffi::NulError> {
   let win = Rc::new(RefCell::new(win));
   WINS.with_borrow_mut(|ws| {
     ws.push(Slot { id, window, area, win, surface, shown: false, overlay: cfg.overlay })
+  });
+  // Its largest size, and its state before it shows.
+  as_window(id, || {
+    with((), |w| {
+      w.limit();
+      w.tell();
+    })
   });
   if !cfg.hidden {
     front(id);
@@ -515,8 +567,12 @@ fn front(id: u64) {
   }) else {
     return;
   };
-  if let (Some(anchor), Ok((size, zoom))) = (overlay, size) {
-    overlay::place(window, size, anchor, true, zoom);
+  if let Ok((size, zoom)) = size {
+    if let Some(anchor) = overlay {
+      overlay::place(window, size, anchor, true, zoom);
+    }
+
+    panel::place(id, size, zoom);
   }
 
   let token = overlay.is_none().then(activation_token).flatten();
@@ -533,6 +589,7 @@ fn front(id: u64) {
       connect_id(clock, c"layout", on_layout as Fp, AFTER, id);
       connect_id(clock, c"after-paint", on_after_paint as Fp, 0, id);
       as_window(id, || with((), |w| w.input.realized((g.gtk_widget_get_window)(area))));
+      panel::activate(id);
       // Shown for the first time, it comes in front as any new window: presenting it as well
       // has Wayland compositors (sway) place it twice, the pointer losing it.
       return;
@@ -659,19 +716,24 @@ impl Win {
     self.rt.event(ev)
   }
 
-  /// After every callback: the size, the file panel ([files]) and the context menu
-  /// ([app::gtk_menu]) the app asked for, the cursor, quitting, and what runs the loop next
-  /// ([next]).
+  /// After every callback: the size, the file panel ([files]), the alerts ([alert]) and the
+  /// context menu ([app::gtk_menu]) the app asked for, the cursor, quitting, and what runs the loop
+  /// next ([next]).
   fn sync(&mut self) {
     let g = gtk();
     self.drain_ime();
     self.sync_ime();
     self.apply_resize();
+    self.apply_controls();
     if let Some(d) = self.rt.take_file_dialog()
       && let Err(e) = files::show(self.id, self.window, &d)
     {
       eprintln!("nimbo: {e}");
-      self.send(Event::FileDialog(None));
+      self.send(Event::FileDialog(Vec::new()));
+    }
+
+    for (on, a) in self.rt.take_alerts() {
+      alert::ask(self.id, on, a);
     }
 
     if let Some((on, at, menu)) = self.rt.take_context_menu() {
@@ -679,6 +741,8 @@ impl Win {
       let at = Point::new(at.x * self.zoom, at.y * self.zoom);
       app::gtk_menu::ask(self.id, self.area, press, on, at, &menu);
     }
+
+    self.begin_drag();
 
     self.sync_cursor();
     if self.rt.quit_requested() {
@@ -767,62 +831,6 @@ impl Win {
     self.apply_resize();
   }
 
-  /// Takes the size the app asked for ([Runtime::take_resize]): a resizable window is resized
-  /// to it (GTK leaves its own title bar out of the size), its least size lowered with it; a
-  /// fixed one gets it as the area's size, which GTK fits the window to.
-  fn apply_resize(&mut self) {
-    let Some(size) = self.rt.take_resize() else { return };
-    if self.resizable && (self.min.w > size.w || self.min.h > size.h) {
-      self.min = Size::new(self.min.w.min(size.w), self.min.h.min(size.h));
-      let [w, h] = gtk_px(self.min, self.zoom);
-      unsafe { (gtk().gtk_widget_set_size_request)(self.area, w, h) };
-    }
-
-    self.set_size(size);
-  }
-
-  /// Takes the desktop's zoom ([settings::zoom]) if it changed: the window keeps its size in
-  /// points, and its least size and an overlay's margin.
-  fn fit(&mut self) {
-    let zoom = settings::zoom();
-    if std::mem::replace(&mut self.zoom, zoom) == zoom {
-      return;
-    }
-
-    if self.resizable {
-      let [w, h] = gtk_px(self.min, zoom);
-      unsafe { (gtk().gtk_widget_set_size_request)(self.area, w, h) };
-    }
-
-    if let Some(anchor) = self.overlay {
-      overlay::margin(self.window, anchor, zoom);
-    }
-
-    self.set_size(self.rt.size);
-  }
-
-  /// Sizes the window, or a fixed one's area, to `size` points; a hidden one's runtime takes
-  /// them at once ([Win::size]).
-  fn set_size(&mut self, size: Size) {
-    let g = gtk();
-    let [w, h] = gtk_px(size, self.zoom);
-    match self.resizable {
-      true => unsafe { (g.gtk_window_resize)(self.window, w, h) },
-      false => unsafe { (g.gtk_widget_set_size_request)(self.area, w, h) },
-    }
-
-    if !self.mapped() {
-      let scale = self.device_scale() as f32 * self.zoom;
-      self.rt.resize(size, scale);
-    }
-
-    if let Some(anchor) = self.overlay {
-      overlay::place(self.window, size, anchor, false, self.zoom);
-    }
-
-    self.rt.redraw();
-  }
-
   /// Shows the runtime's cursor over the area: the theme's, by its CSS name.
   fn sync_cursor(&mut self) {
     let c = self.rt.cursor();
@@ -870,6 +878,8 @@ fn name(c: Cursor) -> S {
     Cursor::Grab => c"grab",
     Cursor::Grabbing => c"grabbing",
     Cursor::NotAllowed => c"not-allowed",
+    // GDK's blank cursor, on X11 and Wayland alike.
+    Cursor::Hidden => c"none",
   };
 
   n.as_ptr()
@@ -1005,12 +1015,6 @@ unsafe extern "C" fn on_wake(data: P) -> c_int {
   FALSE
 }
 
-/// Minimized or shown again: frames stop or go on.
-unsafe extern "C" fn on_state(_: P, _: P, data: P) -> c_int {
-  with_data(data, (), |_| {});
-  FALSE
-}
-
 /// The area's input, to [input] as the window's.
 unsafe extern "C" fn on_event(area: P, ev: P, data: P) -> c_int {
   as_window(id_of(data), || unsafe { input::on_event(area, ev, null_mut()) })
@@ -1048,51 +1052,6 @@ unsafe extern "C" fn on_destroy(_: P) -> c_int {
   }
 
   FALSE
-}
-
-// MARK: Clipboard
-
-/// The CLIPBOARD selection as GTK keeps it: GTK serves our text to readers; a paste waits for
-/// the owner in a nested main loop, whose callbacks find the window busy.
-struct Clip(P);
-
-impl Clipboard for Clip {
-  fn read(&self) -> Option<String> {
-    let g = gtk();
-    let s = unsafe { (g.gtk_clipboard_wait_for_text)(self.0) };
-    if s.is_null() {
-      return None;
-    }
-
-    let text = unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
-    unsafe { (g.g_free)(s.cast()) };
-    Some(text)
-  }
-
-  fn write(&mut self, s: &str) {
-    // A compositor with data control takes it without the focus, which GTK's write needs there.
-    if app::paste::write_text(s) {
-      return;
-    }
-
-    let len = s.len().min(c_int::MAX as usize) as c_int;
-    unsafe { (gtk().gtk_clipboard_set_text)(self.0, s.as_ptr().cast(), len) };
-  }
-
-  /// The owner asked for its targets only, not its text (a shorter nested wait).
-  fn has_text(&self) -> bool {
-    unsafe { (gtk().gtk_clipboard_wait_is_text_available)(self.0) != 0 }
-  }
-}
-
-/// The system clipboard outside a window, GTK's CLIPBOARD selection: on the main thread while
-/// the app runs (GTK initialized), `None` elsewhere.
-pub fn clipboard() -> Option<impl Clipboard> {
-  if !app::running() {
-    return None;
-  }
-
-  Some(Clip(unsafe { (load()?.gtk_clipboard_get)(CLIPBOARD) }))
 }
 
 #[cfg(test)]

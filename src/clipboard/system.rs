@@ -1,33 +1,44 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
-//! The system clipboard outside a window, an OS service: plain text ([SystemClipboard]), and the
+//! The system clipboard outside a window, an OS service: its types ([SystemClipboard]), and the
 //! whole clipboard taken and put back ([Snapshot]) around text that tells when it is read
 //! ([SystemClipboard::offer]); see the parent module.
 
-use super::Clipboard;
+use super::{Clipboard, Contents, Sealed};
 use crate::platform::{clipboard, paste as imp};
 
-/// The system clipboard, plain text, as each window's runtime has it: for code outside a window
-/// (a tray menu's Copy, a paste of the app's own). On the main thread, while the app runs
-/// ([crate::app()]): Windows writes through the app's hidden window, Linux through GTK, which also
-/// serves the text to other apps; with no app running it reads nothing and writes nothing there.
+/// The system clipboard as each window's runtime has it, for code outside a window (a tray menu's
+/// Copy, a paste of the app's own). On the main thread, while the app runs ([crate::app()]):
+/// Windows writes through the app's hidden window, Linux through GTK, which also serves the
+/// contents to other apps; with no app running it reads nothing and writes nothing there.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClipboard;
+
+impl Sealed for SystemClipboard {}
 
 impl Clipboard for SystemClipboard {
   fn read(&self) -> Option<String> {
     clipboard()?.read()
   }
 
-  fn write(&mut self, s: &str) {
+  fn read_html(&self) -> Option<String> {
+    clipboard()?.read_html()
+  }
+
+  fn read_image(&self) -> Option<Vec<u8>> {
+    clipboard()?.read_image()
+  }
+
+  fn write(&mut self, contents: Contents) {
     if let Some(mut c) = clipboard() {
-      c.write(s);
+      c.write(contents);
     }
   }
 }
 
 /// Every item on the clipboard with the bytes of each of its types, to put back as it was.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Snapshot {
   /// Each item's types (the OS's names: see the module docs) with their bytes.
   pub items: Vec<Vec<(String, Vec<u8>)>>,

@@ -5,12 +5,14 @@
 //! GVariants built from an owned tree ([V]), so what the tray and the portals get is plain Rust
 //! data until it goes out (and testable without a bus).
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use super::dl::fns;
 use super::{Fp, P, S, lib};
@@ -54,6 +56,7 @@ fns!(Gio {
   fn g_dbus_method_invocation_return_value(inv: P, v: P);
   fn g_dbus_method_invocation_return_dbus_error(inv: P, name: S, msg: S);
   fn g_variant_new_int32(v: i32) -> P;
+  fn g_variant_new_int64(v: i64) -> P;
   fn g_variant_new_uint32(v: u32) -> P;
   fn g_variant_new_boolean(v: c_int) -> P;
   fn g_variant_new_string(v: S) -> P;
@@ -74,6 +77,12 @@ fns!(Gio {
   fn g_variant_get_string(v: P, len: *mut usize) -> S;
   fn g_variant_get_handle(v: P) -> i32;
   fn g_variant_lookup_value(dict: P, key: S, ty: S) -> P;
+  fn g_variant_get_fixed_array(v: P, n: *mut usize, size: usize) -> *const c_void;
+  fn g_main_context_new() -> P;
+  fn g_main_context_push_thread_default(ctx: P);
+  fn g_main_context_pop_thread_default(ctx: P);
+  fn g_main_context_iteration(ctx: P, block: c_int) -> c_int;
+  fn g_main_context_unref(ctx: P);
   fn g_variant_ref_sink(v: P) -> P;
   fn g_variant_unref(v: P);
   fn g_error_free(e: P);
@@ -299,6 +308,47 @@ fn call_with(
   }
 }
 
+/// Calls `method`, then waits at most `wait` for `dest`'s signal `member` of `iface` on `path`
+/// (subscribed first): its parameters, `None` when none came. Only a main context of the thread's
+/// own runs meanwhile, nothing of the app's: for a wait for the user (the Secret Service's prompt).
+pub fn call_until(
+  bus: P,
+  names: [&str; 4],
+  args: V,
+  member: &str,
+  wait: Duration,
+) -> Result<Option<Gv>, String> {
+  unsafe extern "C" fn came(_: P, _: S, _: S, _: S, _: S, params: P, data: P) {
+    let slot = unsafe { &*(data as *const RefCell<Option<Gv>>) };
+    slot.replace(Some(Gv::borrowed(params)));
+  }
+
+  let g = f();
+  let [dest, path, iface, method] = names;
+  let got = RefCell::new(None::<Gv>);
+  let ctx = unsafe { (g.g_main_context_new)() };
+  unsafe { (g.g_main_context_push_thread_default)(ctx) };
+  // `got` outlives the subscription, which ends before it goes: nothing to free.
+  let data = (&got as *const RefCell<Option<Gv>>) as P;
+  let sub = subscribe(bus, dest, iface, member, Some(path), came as Fp, (data, null()));
+  let out = call(bus, dest, path, iface, method, args, MS).map(|_| {
+    let end = Instant::now() + wait;
+    while got.borrow().is_none() && Instant::now() < end {
+      if unsafe { (g.g_main_context_iteration)(ctx, 0) } == 0 {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    }
+  });
+
+  unsubscribe(bus, sub);
+  unsafe {
+    (g.g_main_context_pop_thread_default)(ctx);
+    (g.g_main_context_unref)(ctx);
+  }
+
+  out.map(|_| got.take())
+}
+
 /// Subscribes `cb` (`GDBusSignalCallback`) to `member` of `iface` from `sender` only (GDBus
 /// follows a well-known name's owner), on `path` (any when `None`); `data` ([weak]'s) is freed
 /// when unsubscribed.
@@ -488,6 +538,7 @@ pub fn request(
 #[derive(Clone, Debug, PartialEq)]
 pub enum V {
   I(i32),
+  X(i64),
   U(u32),
   B(bool),
   S(String),
@@ -521,6 +572,7 @@ impl V {
   pub fn ty(&self) -> String {
     match self {
       V::I(_) => "i".into(),
+      V::X(_) => "x".into(),
       V::U(_) => "u".into(),
       V::B(_) => "b".into(),
       V::S(_) => "s".into(),
@@ -540,6 +592,7 @@ impl V {
     unsafe {
       match self {
         V::I(v) => (g.g_variant_new_int32)(*v),
+        V::X(v) => (g.g_variant_new_int64)(*v),
         V::U(v) => (g.g_variant_new_uint32)(*v),
         V::B(v) => (g.g_variant_new_boolean)(*v as c_int),
         V::S(s) => (g.g_variant_new_string)(cstr(s).as_ptr()),
@@ -614,6 +667,25 @@ impl Gv {
 
   pub fn bool(&self) -> bool {
     self.ty() == "b" && unsafe { (f().g_variant_get_boolean)(self.0) } != 0
+  }
+
+  /// The bytes of an `ay`; empty for anything else.
+  pub fn bytes(&self) -> Vec<u8> {
+    if self.ty() != "ay" {
+      return Vec::new();
+    }
+
+    let mut n = 0;
+    let p = unsafe { (f().g_variant_get_fixed_array)(self.0, &mut n, 1) };
+    match p.is_null() || n == 0 {
+      true => Vec::new(),
+      false => unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n) }.to_vec(),
+    }
+  }
+
+  /// The strings or object paths of an array (`as`, `ao`).
+  pub fn strs(&self) -> Vec<String> {
+    (0..self.len()).map(|i| self.child(i).str()).collect()
   }
 
   /// A string or an object path; empty for anything else.

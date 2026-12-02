@@ -1,31 +1,130 @@
 // Copyright (c) vladkens | MIT License | https://github.com/vladkens/nimbo
 
-//! Tests of `examples/fields.rs` through the harness: typing, moves by word and line, selection by
-//! Shift and the mouse (click, drag, double and triple click), the clipboard, undo and redo, Enter
-//! and Tab; an input method's composition kept out of the value until committed, a commit and a new
+//! Tests through the harness of the app below: typing, moves by word and line, selection by Shift
+//! and the mouse (click, drag, double and triple click), the clipboard, undo and redo, Enter and
+//! Tab; an input method's composition kept out of the value until committed, a commit and a new
 //! composition back to back, a value the app sets meanwhile held, Enter completing it; the
 //! password's dots, clipboard and input method; the placeholder, the disabled field, selectable
-//! text, and the caret's blink timers only while a field has focus (the first one from the
-//! start). Assistive technology reads the fields' text as shown, a composition in it, never the
-//! password's, and sets it, over a value the app set while composing. Windows' and Linux's keys
-//! (Ctrl, Insert, Home and End) and macOS's, each played on any host; the edit menu of a
-//! right-click, its items enabled as they can act, and what it runs; the menu bar's Edit items.
+//! text, and the caret's blink timers only while a field has focus (the first one from the start).
+//! Assistive technology reads the fields' text as shown, a composition in it, never the password's,
+//! and sets it, over a value the app set while composing. Windows' and Linux's keys (Ctrl, Insert,
+//! Home and End) and macOS's, each played on any host; the edit menu of a right-click, its items
+//! enabled as they can act, and what it runs; the menu bar's Edit items.
 
-#[path = "../examples/fields.rs"]
-#[expect(dead_code, reason = "its main and what this file doesn't use")]
-// The example sets the Windows subsystem, an attribute of its own crate, not of this module.
-#[cfg_attr(windows, expect(unused_attributes, reason = "its windows_subsystem"))]
-mod fields;
+mod app {
 
+  //! Text fields and selectable text: a name, an e-mail with a placeholder, a password, notes over
+  //! several lines, a disabled field and a paragraph to select and copy. Enter in a single-line
+  //! field shows what it submitted; Tab moves between the fields. Input methods compose in place
+  //! (try Pinyin or Japanese).
+
+  use nimbo::{Align, App, Axis, Size, Style, TextField, TextStyle, Ui, grow, px};
+
+  pub const SIZE: Size = Size::new(460.0, 340.0);
+
+  pub const NAME: &str = "name";
+  pub const EMAIL: &str = "email";
+  pub const PASSWORD: &str = "password";
+  pub const NOTES: &str = "notes";
+  pub const OFF: &str = "off";
+  pub const ABOUT: &str = "about";
+
+  /// The paragraph to select.
+  pub const TEXT: &str = "Selectable text takes the pointer and the keys as a field does, but \
+    only selects and copies: double-click a word, triple-click a line, Shift and the arrows.";
+
+  #[derive(Default)]
+  pub struct Fields {
+    pub name: String,
+    pub email: String,
+    pub password: String,
+    pub notes: String,
+    pub off: String,
+    /// What Enter submitted last, and from which field.
+    pub submitted: Option<(&'static str, String)>,
+    /// Fields whose text changed, in order.
+    pub changes: Vec<&'static str>,
+  }
+
+  impl Fields {
+    pub fn new() -> Self {
+      let off = "Read only".to_owned();
+      Self { off, ..Self::default() }
+    }
+  }
+
+  impl App for Fields {
+    fn view(&mut self, ui: &mut Ui) {
+      let t = ui.theme();
+      let row = Style::new().w(grow()).gap(12.0).align(Align::Start, Align::Center);
+      let label = Style::new().w(px(72.0));
+      ui.col(Style::new().grow().pad(20.0).gap(12.0).bg(t.bg()), |ui| {
+        let single: [(&'static str, &str, &'static str); 3] =
+          [(NAME, "Name", ""), (EMAIL, "E-mail", "name@example.com"), (PASSWORD, "Password", "")];
+        for (id, title, hint) in single {
+          ui.row(row, |ui| {
+            ui.row(label, |ui| ui.text(title, t.label()));
+            let text = match id {
+              NAME => &mut self.name,
+              EMAIL => &mut self.email,
+              _ => &mut self.password,
+            };
+
+            // Named by its label for assistive technology; the first field takes the focus as the
+            // window opens.
+            ui.a11y_label(title);
+            let ui = if id == NAME { ui.id(id).autofocus() } else { ui.id(id) };
+            let r = match id {
+              PASSWORD => ui.secure_field(text, "Required"),
+              _ => ui.text_field(text, hint),
+            };
+
+            if r.changed {
+              self.changes.push(id);
+            }
+
+            // A password is not shown back.
+            if r.submitted {
+              let shown = if id == PASSWORD { "•••".to_owned() } else { text.clone() };
+              self.submitted = Some((id, shown));
+            }
+          });
+        }
+
+        ui.row(row.align(Align::Start, Align::Start), |ui| {
+          ui.row(label.pads([4.0, 0.0, 0.0, 0.0]), |ui| ui.text("Notes", t.label()));
+          // A multi-line field fills the height its parent gives it.
+          ui.col(Style::new().w(grow()).h(px(84.0)), |ui| {
+            let notes = TextField::new(&mut self.notes, "A few lines").axis(Axis::Vertical);
+            if notes.show(ui.a11y_label("Notes").id(NOTES)).changed {
+              self.changes.push(NOTES);
+            }
+          });
+        });
+
+        ui.row(row, |ui| {
+          ui.row(label, |ui| ui.text("Disabled", t.label()));
+          ui.disabled(true).a11y_label("Disabled").id(OFF).text_field(&mut self.off, "");
+        });
+
+        ui.id(ABOUT).selectable_text(TEXT, TextStyle::new(t.font(), t.text()));
+        if let Some((id, text)) = &self.submitted {
+          ui.text(format_args!("Submitted {id}: {text}"), t.label().color(t.secondary()));
+        }
+      });
+    }
+  }
+}
+
+use app::*;
 #[expect(dead_code, reason = "this file uses a part of the helpers")]
 mod common;
 
 use std::time::Duration;
 
 use common::reads;
-use fields::*;
-use nimbo::ui::Action;
-use nimbo::{Command, Event, Harness, Id, Key, Modifiers, NamedKey, Os, Sel};
+use nimbo::a11y::Action;
+use nimbo::{Command, Event, Harness, Id, Key, Modifiers, NamedKey, Os, character_palette};
 
 const NONE: Modifiers = Modifiers::empty();
 const CTRL: Modifiers = Modifiers::CONTROL;
@@ -38,8 +137,15 @@ fn text_of(id: &str) -> Id {
   Id::of(id).key("text")
 }
 
-fn sel(h: &Harness<Fields>, id: &str) -> Sel {
-  h.editor(Id::of(id)).unwrap().sel()
+/// A field's selection: its anchor and head.
+fn sel(h: &Harness<Fields>, id: &str) -> (usize, usize) {
+  h.selection(Id::of(id)).unwrap()
+}
+
+/// The text selected in a field or selectable text.
+fn selected(h: &Harness<Fields>, id: Id) -> &str {
+  let (a, b) = h.selection(id).unwrap();
+  &h.text(id).unwrap()[a.min(b)..a.max(b)]
 }
 
 fn clipboard(h: &mut Harness<Fields>) -> Option<String> {
@@ -59,7 +165,7 @@ fn fields() -> Harness<Fields> {
 fn fields_on(os: Os, text: &str, clip: &str) -> Harness<Fields> {
   let mut h = fields();
   h.set_os(os);
-  h.clipboard().write(clip);
+  h.clipboard().write(clip.into());
   h.click_id(Id::of(NAME));
   h.type_text(text);
   h
@@ -131,21 +237,21 @@ fn pc_keys_move_and_delete_by_words() {
   for os in [Os::Windows, Os::Linux] {
     let h = &mut fields_on(os, "alpha beta gamma", "");
     h.key(NamedKey::ArrowLeft, CTRL);
-    assert_eq!(sel(h, NAME), Sel::caret(11), "{os:?}");
+    assert_eq!(sel(h, NAME), (11, 11), "{os:?}");
     h.key(NamedKey::ArrowLeft, CTRL | SHIFT);
-    assert_eq!(sel(h, NAME), Sel::new(11, 6), "{os:?}");
+    assert_eq!(sel(h, NAME), (11, 6), "{os:?}");
 
     h.key(NamedKey::Home, NONE);
-    assert_eq!(sel(h, NAME), Sel::caret(0), "{os:?}");
+    assert_eq!(sel(h, NAME), (0, 0), "{os:?}");
     h.key(NamedKey::ArrowRight, CTRL);
-    assert_eq!(sel(h, NAME), Sel::caret(5), "{os:?}");
+    assert_eq!(sel(h, NAME), (5, 5), "{os:?}");
     h.key(NamedKey::End, SHIFT);
-    assert_eq!(sel(h, NAME), Sel::new(5, 16), "{os:?}");
+    assert_eq!(sel(h, NAME), (5, 16), "{os:?}");
 
     h.key(NamedKey::Home, CTRL);
-    assert_eq!(sel(h, NAME), Sel::caret(0), "{os:?}");
+    assert_eq!(sel(h, NAME), (0, 0), "{os:?}");
     h.key(NamedKey::End, CTRL);
-    assert_eq!(sel(h, NAME), Sel::caret(16), "{os:?}");
+    assert_eq!(sel(h, NAME), (16, 16), "{os:?}");
 
     h.key(NamedKey::Backspace, CTRL);
     assert_eq!(h.app().name, "alpha beta ", "{os:?}");
@@ -177,7 +283,7 @@ fn pc_keys_undo_and_redo() {
 fn the_first_field_has_the_focus_from_the_start() {
   let mut h = fields();
   assert!(!h.frame(), "a frame without changes");
-  assert_eq!(h.focused(), Some(Id::of(NAME)));
+  assert_eq!(h.focus_id(), Some(Id::of(NAME)));
   assert_eq!(h.due_in(), Some(Duration::from_millis(500)));
 }
 
@@ -186,7 +292,7 @@ fn typing_word_moves_undo_and_the_clipboard() {
   let h = &mut fields();
   let name = Id::of(NAME);
   h.click_id(name);
-  assert_eq!(h.focused(), Some(name));
+  assert_eq!(h.focus_id(), Some(name));
   assert!(h.text_input().is_some(), "a field takes input methods");
   assert!(h.type_text("Hello world"));
   assert_eq!(h.app().name, "Hello world");
@@ -198,11 +304,11 @@ fn typing_word_moves_undo_and_the_clipboard() {
 
   // Alt-Left a word, Cmd-Left the line's start, Shift-Alt-Right selects a word.
   h.key(NamedKey::ArrowLeft, Modifiers::ALT);
-  assert_eq!(sel(h, NAME), Sel::caret(6));
+  assert_eq!(sel(h, NAME), (6, 6));
   h.key(NamedKey::ArrowLeft, CMD);
-  assert_eq!(sel(h, NAME), Sel::caret(0));
+  assert_eq!(sel(h, NAME), (0, 0));
   h.key(NamedKey::ArrowRight, Modifiers::ALT | Modifiers::SHIFT);
-  assert_eq!(sel(h, NAME), Sel::new(0, 5));
+  assert_eq!(sel(h, NAME), (0, 5));
   h.type_text("Howdy");
   assert_eq!(h.app().name, "Howdy world");
   h.key(NamedKey::Backspace, NONE);
@@ -232,7 +338,7 @@ fn typing_word_moves_undo_and_the_clipboard() {
   assert!(!h.key(NamedKey::Enter, NONE));
   assert_eq!(h.app().submitted, Some((NAME, "Howd worldHowd world".to_owned())));
   h.key(NamedKey::Tab, NONE);
-  assert_eq!(h.focused(), Some(Id::of(EMAIL)));
+  assert_eq!(h.focus_id(), Some(Id::of(EMAIL)));
 }
 
 #[test]
@@ -248,17 +354,17 @@ fn the_mouse_selects() {
 
   // A click at the text's start puts the caret there.
   h.click(t.x + 1.0, y);
-  assert_eq!(sel(h, NAME), Sel::caret(0));
+  assert_eq!(sel(h, NAME), (0, 0));
 
   // A double click selects the word under it, a triple click the line.
   let w = h.rect(text_of(NAME)).unwrap().w;
   let mid = t.x + w / 2.0;
   h.press_with(mid, y, 2, NONE);
   h.release(mid, y);
-  assert_eq!(h.editor(name).unwrap().selected(), "beta");
+  assert_eq!(selected(h, name), "beta");
   h.press_with(mid, y, 3, NONE);
   h.release(mid, y);
-  assert_eq!(h.editor(name).unwrap().selected(), "alpha beta gamma");
+  assert_eq!(selected(h, name), "alpha beta gamma");
 
   // A drag from the start to the end selects what it went over, frames between.
   h.press(t.x + 1.0, y);
@@ -266,7 +372,7 @@ fn the_mouse_selects() {
   h.move_to(t.x + w + 4.0, y);
   h.frame();
   h.release(t.x + w + 4.0, y);
-  assert_eq!(sel(h, NAME), Sel::new(0, 16));
+  assert_eq!(sel(h, NAME), (0, 16));
 
   // A drag that comes and goes between frames (press, move, release) selects all the same.
   h.click(t.x + 1.0, y);
@@ -274,14 +380,14 @@ fn the_mouse_selects() {
   h.move_to(mid, y);
   h.release(mid, y);
   let s = sel(h, NAME);
-  assert!(s.anchor == 0 && (6..=11).contains(&s.head), "{s:?}");
+  assert!(s.0 == 0 && (6..=11).contains(&s.1), "{s:?}");
 
   // Shift-click extends from the anchor.
   h.click(t.x + 1.0, y);
   h.press_with(mid, y, 1, Modifiers::SHIFT);
   h.release(mid, y);
   let s = sel(h, NAME);
-  assert!(s.anchor == 0 && (6..=11).contains(&s.head), "{s:?}");
+  assert!(s.0 == 0 && (6..=11).contains(&s.1), "{s:?}");
 }
 
 /// The caret scrolled into view: at the end of a long line, then at its start, the second asked
@@ -326,7 +432,7 @@ fn input_methods_compose_apart_from_the_value() {
   assert!(h.ime_mark("n"));
   assert!(h.ime_mark("ni"));
   assert_eq!(h.app().notes, "ab");
-  assert_eq!(h.editor(notes).unwrap().text(), "abni");
+  assert_eq!(h.text(notes).unwrap(), "abni");
   assert_eq!(h.text_input().unwrap().marked(), Some(2..4));
   assert!(h.text_input().unwrap().caret_rect().is_some(), "where the candidates go");
 
@@ -346,12 +452,12 @@ fn input_methods_compose_apart_from_the_value() {
   h.ime_mark("h");
   assert!(h.ime_commit("好"));
   h.ime_mark("m");
-  assert_eq!((h.app().notes.as_str(), h.editor(notes).unwrap().text()), ("ab你好", "ab你好m"));
+  assert_eq!((h.app().notes.as_str(), h.text(notes).unwrap()), ("ab你好", "ab你好m"));
 
   // A value the app sets while composing waits for the end; a commit makes it stale.
   h.app_mut().notes = "from the app".into();
   h.frame();
-  assert_eq!(h.editor(notes).unwrap().text(), "ab你好m");
+  assert_eq!(h.text(notes).unwrap(), "ab你好m");
   h.ime_commit("吗");
   h.frame();
   assert_eq!(h.app().notes, "ab你好吗");
@@ -362,7 +468,7 @@ fn input_methods_compose_apart_from_the_value() {
   h.frame();
   h.ime_mark("");
   h.frame();
-  assert_eq!(h.editor(notes).unwrap().text(), "from the app");
+  assert_eq!(h.text(notes).unwrap(), "from the app");
   assert_eq!(h.app().notes, "from the app");
 
   // Enter during a composition only completes it: no line break.
@@ -403,14 +509,14 @@ fn a_password_shows_dots_and_keeps_its_secret() {
   h.key(Key::Char('x'), CMD);
   assert_eq!((clipboard(h), h.app().password.as_str()), (before, "sécret"));
   h.key(NamedKey::ArrowLeft, Modifiers::ALT);
-  assert_eq!(sel(h, PASSWORD), Sel::caret(0));
+  assert_eq!(sel(h, PASSWORD), (0, 0));
 
   // A click lands between dots, in the text's offsets: after the second character.
   h.frame();
   let t = h.rect(text_of(PASSWORD)).unwrap();
   let dot = t.w / 6.0;
   h.click(t.x + dot * 2.0 + 0.5, t.y + t.h / 2.0);
-  assert_eq!(sel(h, PASSWORD), Sel::caret(3));
+  assert_eq!(sel(h, PASSWORD), (3, 3));
 }
 
 #[test]
@@ -422,28 +528,28 @@ fn placeholder_disabled_and_selectable() {
   // Disabled: no focus by a click or Tab, its text unchanged.
   let off = Id::of(OFF);
   h.click_id(off);
-  assert_ne!(h.focused(), Some(off));
+  assert_ne!(h.focus_id(), Some(off));
   h.click_id(Id::of(NOTES));
   h.key(NamedKey::Tab, NONE);
-  assert_ne!(h.focused(), Some(off));
+  assert_ne!(h.focus_id(), Some(off));
 
   // Selectable text: a word by a double click, copied; typing changes nothing.
   let about = Id::of(ABOUT);
   let r = h.rect(about).unwrap();
   h.press_with(r.x + 20.0, r.y + 8.0, 2, NONE);
   h.release(r.x + 20.0, r.y + 8.0);
-  assert_eq!(h.focused(), Some(about));
-  assert_eq!(h.editor(about).unwrap().selected(), "Selectable");
+  assert_eq!(h.focus_id(), Some(about));
+  assert_eq!(selected(h, about), "Selectable");
   assert!(h.text_input().is_none(), "selectable text takes no input method");
   h.key(Key::Char('c'), CMD);
   assert_eq!(clipboard(h).as_deref(), Some("Selectable"));
   h.type_text("x");
-  assert_eq!(h.editor(about).unwrap().text(), TEXT);
+  assert_eq!(h.text(about).unwrap(), TEXT);
 
   // Without a focused field the window sleeps: no caret, no timer.
   h.click(SIZE.w - 4.0, SIZE.h - 4.0);
   h.wait(Duration::from_millis(600));
-  assert_eq!((h.focused(), h.due_in()), (None, None));
+  assert_eq!((h.focus_id(), h.due_in()), (None, None));
   assert!(!h.frame());
 }
 
@@ -510,7 +616,7 @@ fn an_assistive_value_supersedes_one_held() {
   h.frame();
   assert!(h.act(name, Action::SetValue("old".into())));
   h.frame();
-  assert_eq!((h.app().name.as_str(), h.editor(name).unwrap().text()), ("old", "old"));
+  assert_eq!((h.app().name.as_str(), h.text(name).unwrap()), ("old", "old"));
   reads(&h.a11y(), &["text field \"Name\" value \"old\" focused"]);
 }
 
@@ -549,6 +655,13 @@ fn menu(h: &Harness<Fields>) -> Vec<String> {
   items.collect()
 }
 
+/// A field's edit menu as [menu] reads it: `items`, then Emoji & Symbols where the system has a
+/// character palette.
+fn field_menu(items: &[&str]) -> Vec<String> {
+  let emoji = character_palette::available().is_ok().then_some("Emoji & Symbols");
+  items.iter().copied().chain(emoji).map(String::from).collect()
+}
+
 /// Chooses the item labelled `item` in the open edit menu: Cut, Copy, Paste and Select All in a
 /// field, Copy and Select All in selectable text; the field runs it as it is built next.
 fn choose(h: &mut Harness<Fields>, item: &str) {
@@ -563,7 +676,7 @@ fn a_right_click_opens_the_edit_menu() {
   let h = &mut fields_on(Os::Windows, "hello", "moon");
   h.click_id(Id::of(EMAIL));
   right_click(h, NAME);
-  assert_eq!(menu(h), ["Cut disabled", "Copy disabled", "Paste", "Select All"]);
+  assert_eq!(menu(h), field_menu(&["Cut disabled", "Copy disabled", "Paste", "Select All"]));
   let (m, r) = (h.rect(Id::of(NAME).key("edit").key("menu")).unwrap(), h.rect(Id::of(NAME)));
   assert_eq!((m.x, m.y), (r.unwrap().x + 12.0, r.unwrap().y + 8.0), "at the pointer");
   // The ring stays on the field.
@@ -573,12 +686,12 @@ fn a_right_click_opens_the_edit_menu() {
   h.key(NamedKey::Escape, NONE);
   h.frame();
   assert!(menu(h).is_empty());
-  assert_eq!(h.focused(), Some(Id::of(NAME)));
+  assert_eq!(h.focus_id(), Some(Id::of(NAME)));
   right_click(h, NAME);
   choose(h, "Select All");
-  assert_eq!(sel(h, NAME), Sel::new(0, 5));
+  assert_eq!(sel(h, NAME), (0, 5));
   right_click(h, NAME);
-  assert_eq!(menu(h), ["Cut", "Copy", "Paste", "Select All"]);
+  assert_eq!(menu(h), field_menu(&["Cut", "Copy", "Paste", "Select All"]));
   choose(h, "Cut");
   assert_eq!((clipboard(h).as_deref(), h.app().name.as_str()), (Some("hello"), ""));
   assert_eq!(h.app().changes.last(), Some(&NAME));
@@ -598,26 +711,31 @@ fn a_native_edit_menu_is_asked_for_and_answered() {
   let r = h.rect(Id::of(NAME)).unwrap();
   let (at, asked) = h.context_menu(Some("Copy")).expect("a menu asked for");
   assert_eq!((at.x, at.y), (r.x + 12.0, r.y + 8.0), "at the pointer");
-  let items: Vec<_> = asked.items.iter().map(|i| (i.label(), i.is_enabled())).collect();
-  let want = [("Cut", true), ("Copy", true), ("Paste", true), ("", false), ("Select All", true)];
+  let items: Vec<_> = asked.items().iter().map(|i| (i.label(), i.is_enabled())).collect();
+  let mut want = vec![("Cut", true), ("Copy", true), ("Paste", true), ("", false)];
+  want.push(("Select All", true));
+  if character_palette::available().is_ok() {
+    want.extend([("", false), ("Emoji & Symbols", true)]);
+  }
+
   assert_eq!(items, want);
-  assert!(matches!(asked.items[3], nimbo::Item::Divider));
+  assert!(matches!(asked.items()[3], nimbo::Item::Divider));
 
   h.frame();
   assert_eq!(clipboard(h).as_deref(), Some("hello"));
 
   // Open until it answers: the field keeps its focus look, then its focus.
-  h.clipboard().write("");
+  h.clipboard().write("".into());
   h.key(NamedKey::ArrowRight, NONE);
   right_click(h, NAME);
   assert!(h.menu_open(Id::of(NAME).key("edit")));
   let (_, asked) = h.context_menu(None).unwrap();
-  let on = asked.items.iter().filter(|i| i.action().is_some()).map(|i| i.is_enabled());
-  let on: Vec<_> = on.collect();
+  let on = asked.items().iter().filter(|i| i.action().is_some()).map(|i| i.is_enabled());
+  let on: Vec<_> = on.take(4).collect();
   assert_eq!(on, [false, false, false, true], "nothing selected, nothing to paste");
   h.frame();
   assert!(!h.menu_open(Id::of(NAME).key("edit")));
-  assert_eq!((h.focused(), h.app().name.as_str()), (Some(Id::of(NAME)), "hello"));
+  assert_eq!((h.focus_id(), h.app().name.as_str()), (Some(Id::of(NAME)), "hello"));
   assert!(h.context_menu(None).is_none(), "asked once");
 }
 
@@ -650,11 +768,12 @@ fn the_edit_menus_paste_pastes() {
   right_click(h, NAME);
   choose(h, "Paste");
   assert_eq!(h.app().name, "moon");
-  assert_eq!(h.focused(), Some(Id::of(NAME)));
+  assert_eq!(h.focus_id(), Some(Id::of(NAME)));
 
-  h.clipboard().write("");
+  h.clipboard().write("".into());
   right_click(h, NAME);
-  assert_eq!(menu(h), ["Cut disabled", "Copy disabled", "Paste disabled", "Select All"]);
+  let want = field_menu(&["Cut disabled", "Copy disabled", "Paste disabled", "Select All"]);
+  assert_eq!(menu(h), want);
 }
 
 /// A password's edit menu copies and cuts nothing, its text selected or not.
@@ -676,7 +795,7 @@ fn selectable_texts_edit_menu_copies() {
   let h = &mut fields();
   right_click(h, ABOUT);
   assert_eq!(menu(h), ["Copy disabled", "Select All"]);
-  assert_eq!(h.focused(), Some(Id::of(ABOUT).key("edit").key("menu")));
+  assert_eq!(h.focus_id(), Some(Id::of(ABOUT).key("edit").key("menu")));
   choose(h, "Select All");
   right_click(h, ABOUT);
   assert_eq!(menu(h), ["Copy", "Select All"]);

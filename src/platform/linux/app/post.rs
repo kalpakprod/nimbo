@@ -15,12 +15,11 @@ use std::ffi::{c_int, c_uint, c_ulong};
 use std::ptr::null;
 use std::sync::OnceLock;
 
-use keyboard_types::{Modifiers, NamedKey};
-
 use super::super::dl::{Lib, fns};
 use super::super::{P, keys, lib};
 use super::{X11, x11};
 use crate::keys::{Key, Shortcut, f_key, strokes};
+use crate::{Modifiers, NamedKey};
 
 fns!(#[expect(non_snake_case, reason = "XTest's names")] Xtst {
   fn XTestFakeKeyEvent(d: P, code: c_uint, press: c_int, delay: c_ulong) -> c_int;
@@ -44,17 +43,22 @@ fn gdk() -> Option<&'static Gdk> {
 }
 
 pub fn ready() -> bool {
-  match super::wayland() {
-    true => super::vkbd::available() || super::remote::granted(),
-    false => x11().zip(xtst()).is_some(),
-  }
+  super::vkbd::available()
+    || match super::wayland() {
+      true => super::remote::granted(),
+      false => x11().zip(xtst()).is_some(),
+    }
 }
 
 pub fn post(s: Shortcut) -> Result<(), String> {
+  // The compositor's virtual keyboard, where it has one (wlroots', Hyprland: their portals have no
+  // RemoteDesktop), by GTK's display: a compositor started from a TTY leaves XDG_SESSION_TYPE so.
+  if let Some(r) = super::vkbd::post(s) {
+    return r;
+  }
+
   if super::wayland() {
-    // The compositor's virtual keyboard, where it has one (wlroots', Hyprland: their portals have
-    // no RemoteDesktop), else the portal's.
-    return super::vkbd::post(s).unwrap_or_else(|| super::remote::post(s));
+    return super::remote::post(s);
   }
 
   let (x, t) = x11().zip(xtst()).ok_or("no libX11 or libXtst")?;

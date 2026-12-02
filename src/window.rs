@@ -2,18 +2,22 @@
 
 //! A window as an app asks for it ([Config]): its title, size, icon, an overlay's place
 //! ([Anchor]), the content under the title bar, and that title bar as the platform reports it
-//! ([TitleBar]).
+//! ([TitleBar]); and the window as the app controls it from inside ([WindowControl]) and the OS
+//! tells it ([WindowState]).
+
+use std::cell::Cell;
 
 use crate::geom::{Point, Rect, Size};
 use crate::locale::Localizations;
 use crate::png::Png;
 #[cfg(doc)]
-use crate::{AppInfo, Harness, Main, Ui, Window, harness, locale};
+use crate::{AppInfo, Cx, Event, Main, Ui, Window, locale};
 
 /// Where an overlay ([Config::overlay]) shows: centred across the work area (the screen
 /// less the menu bar, the Dock or the taskbar) of the screen with the pointer, a margin in points
 /// from its top or bottom edge, or in its middle.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Anchor {
   Top(f32),
   Center,
@@ -36,12 +40,12 @@ impl Anchor {
 
 /// The title bar a unified window's content runs under ([Config::unified]), as the platform
 /// reports it ([Ui::titlebar]), in points from the content's top-left corner.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct TitleBar {
   pub height: f32,
-  /// The window's title ([Config::title]).
-  pub title: &'static str,
+  /// The window's title ([Config::title], or the last [WindowControl::set_title]).
+  pub title: String,
   /// The window's own buttons over the content, macOS's traffic lights, all three; `None` while
   /// they don't show over it (in full screen they come down with the menu bar).
   pub buttons: Option<Rect>,
@@ -49,9 +53,10 @@ pub struct TitleBar {
 
 impl TitleBar {
   /// A title bar `height` high over a window titled `title`, the window's buttons at `buttons`:
-  /// one a platform reports, or a test plays ([harness::mac_titlebar] plays macOS's).
-  pub const fn new(height: f32, title: &'static str, buttons: Option<Rect>) -> Self {
-    Self { height, title, buttons }
+  /// one a platform reports, or a test plays ([harness::mac_titlebar](crate::harness::mac_titlebar)
+  /// plays macOS's).
+  pub fn new(height: f32, title: impl Into<String>, buttons: Option<Rect>) -> Self {
+    Self { height, title: title.into(), buttons }
   }
 }
 
@@ -72,18 +77,20 @@ pub enum WindowToolbarStyle {
 
 /// A window's title and initial content size in points; the harness renders at this size.
 pub struct Config {
-  pub title: &'static str,
-  pub size: Size,
+  pub(crate) title: &'static str,
+  pub(crate) size: Size,
   /// The least content size the window resizes to, in points ([Config::min]).
-  pub min_size: Size,
+  pub(crate) min_size: Size,
+  /// The largest, if any ([Config::max]).
+  pub(crate) max_size: Option<Size>,
   /// The window can be resized (the default).
-  pub resizable: bool,
+  pub(crate) resizable: bool,
   /// Opened without showing ([Config::hidden]) until [Window::front].
-  pub hidden: bool,
+  pub(crate) hidden: bool,
   /// An overlay and where it shows ([Config::overlay]); `None` for a window.
-  pub overlay: Option<Anchor>,
+  pub(crate) overlay: Option<Anchor>,
   /// The content runs under the title bar ([Config::unified]).
-  pub unified: bool,
+  pub(crate) unified: bool,
   /// The window's icon off macOS ([Config::icon]): its side and straight RGBA pixels, `side`²
   /// of them, as only the builder checks; or a PNG's ([Config::png_icon]).
   #[cfg_attr(target_os = "macos", expect(dead_code, reason = "a macOS window has no icon"))]
@@ -91,7 +98,9 @@ pub struct Config {
   #[cfg_attr(target_os = "macos", expect(dead_code, reason = "a macOS window has no icon"))]
   pub(crate) png_icon: Option<Png>,
   /// The app's catalogs ([Config::localizations]).
-  pub localizations: Localizations,
+  pub(crate) localizations: Localizations,
+  /// A tray window and its icon's frame ([Config::tray_window]); `None` for any other.
+  pub(crate) tray: Option<Rect>,
 }
 
 impl Config {
@@ -101,27 +110,60 @@ impl Config {
   pub const fn new(title: &'static str, w: f32, h: f32) -> Self {
     let (size, min_size) = (Size::new(w, h), Self::MIN_SIZE);
     let (resizable, hidden, overlay, unified, icon) = (true, false, None, false, None);
-    let (png_icon, localizations) = (None, &[] as Localizations);
     Self {
       title,
       size,
       min_size,
+      max_size: None,
       resizable,
       hidden,
       overlay,
       unified,
       icon,
-      png_icon,
-      localizations,
+      png_icon: None,
+      localizations: &[],
+      tray: None,
     }
   }
 
-  /// The app's translations ([locale]), a gettext `.po` file's text per language tag:
+  /// The app's translations ([crate::t!]), a gettext `.po` file's text per language tag:
   /// `&[("ru", include_str!("../locales/ru.po"))]`. Only the language in use is read, as a
   /// string first shows. Every window shares them: the last window opened with any gives them, or
   /// [Main::set_localizations], which needs no window.
   pub const fn localizations(self, catalogs: Localizations) -> Self {
     Self { localizations: catalogs, ..self }
+  }
+
+  pub const fn title(&self) -> &'static str {
+    self.title
+  }
+
+  /// The initial content size in points: the harness's (`Harness::new(app, CONFIG.size(), 2.0)`).
+  pub const fn size(&self) -> Size {
+    self.size
+  }
+
+  pub const fn is_resizable(&self) -> bool {
+    self.resizable
+  }
+
+  pub const fn is_hidden(&self) -> bool {
+    self.hidden
+  }
+
+  /// Where the overlay shows ([Config::overlay]); `None` for a window.
+  pub const fn get_overlay(&self) -> Option<Anchor> {
+    self.overlay
+  }
+
+  /// The content runs under the title bar ([Config::unified]).
+  pub const fn is_unified(&self) -> bool {
+    self.unified
+  }
+
+  /// The app's translations ([Config::localizations]).
+  pub const fn get_localizations(&self) -> Localizations {
+    self.localizations
   }
 
   /// The least content size the user can resize the window to, [Config::MIN_SIZE] unless set.
@@ -132,6 +174,21 @@ impl Config {
   /// The least content size as the platform applies it: never more than the initial size.
   pub const fn min(&self) -> Size {
     Size::new(self.min_size.w.min(self.size.w), self.min_size.h.min(self.size.h))
+  }
+
+  /// The largest content size the user can resize the window to, as AppKit's `contentMaxSize`;
+  /// none by default. A zoom keeps to it (Windows and GNOME in the screen's top-left corner;
+  /// Xfce zooms no window that can't fill the screen), full screen on macOS and GNOME too.
+  pub const fn max_size(self, w: f32, h: f32) -> Self {
+    Self { max_size: Some(Size::new(w, h)), ..self }
+  }
+
+  /// The largest content size as the platform applies it: never less than the initial size.
+  pub const fn max(&self) -> Option<Size> {
+    match self.max_size {
+      Some(m) => Some(Size::new(m.w.max(self.size.w), m.h.max(self.size.h))),
+      None => None,
+    }
   }
 
   /// A window of a fixed size: a calculator, a dialog.
@@ -183,11 +240,11 @@ impl Config {
   }
 
   /// An overlay, a HUD over everything: no frame, transparent where the app draws nothing
-  /// (so is its shot: [Harness::set_transparent]), of a fixed size; it never activates the app or
-  /// takes the keys, the mouse goes through it, it shows on every Space and over full-screen
-  /// apps. [Window::front] shows it at `anchor` on the screen with the pointer (again at each
-  /// call), [Window::hide] hides it. Size it to the widest the app draws, as it draws its own
-  /// shape and shadow inside.
+  /// (so is its shot: [Harness::set_transparent](crate::Harness::set_transparent)), of a fixed
+  /// size; it never activates the app or takes the keys, the mouse goes through it, it shows on
+  /// every Space and over full-screen apps. [Window::front] shows it at `anchor` on the screen with
+  /// the pointer (again at each call), [Window::hide] hides it. Size it to the widest the app
+  /// draws, as it draws its own shape and shadow inside.
   ///
   /// Per OS: macOS a borderless non-activating `NSPanel` at the status bar level. Windows a
   /// layered, click-through, topmost tool window with no activation, shown on the current
@@ -198,6 +255,125 @@ impl Config {
   /// and may focus and stack as any window.
   pub const fn overlay(self, anchor: Anchor) -> Self {
     Self { overlay: Some(anchor), resizable: false, ..self }
+  }
+
+  /// A window at a tray icon, as SwiftUI's `MenuBarExtra` with `.window` style: at `icon`, the
+  /// frame [Tray::on_click](crate::tray::Tray::on_click) gives, under a menu bar's icon, above a
+  /// taskbar's; no title bar, fixed, over the other windows, out of the Dock and the taskbar. It
+  /// takes the keys as it shows and closes as it loses them, as a menu does, the app keeping what
+  /// it shows. Wayland places no window: it opens on XWayland, else where the compositor puts it.
+  pub const fn tray_window(self, icon: Rect) -> Self {
+    Self { tray: Some(icon), resizable: false, ..self }
+  }
+}
+
+/// A window as the OS last told it ([WindowControl::state], [Window::state]); [Event::Window]
+/// each time it changes: moved, resized, minimized, zoomed, in or out of full screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct WindowState {
+  /// The window frame's top-left corner in points from the main screen's, y down, as
+  /// [WindowControl::set_position] takes it; kept while minimized, `None` on Wayland. Windows
+  /// counts the invisible resize borders in, a few points left of the frame drawn.
+  pub position: Option<Point>,
+  /// The content size in points, as [Cx::size].
+  pub size: Size,
+  /// In the Dock or the taskbar ([WindowControl::minimize]); Wayland never tells.
+  pub minimized: bool,
+  /// Zoomed, maximized to the screen ([WindowControl::zoom]); never while in full screen.
+  pub zoomed: bool,
+  /// In full screen ([WindowControl::toggle_full_screen]).
+  pub full_screen: bool,
+}
+
+/// What an app asks of its window ([WindowControl]), for the platform to do after the event or
+/// frame that asked, outside the app.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Control {
+  Title(String),
+  Center,
+  Position(Point),
+  Minimize,
+  Zoom,
+  FullScreen,
+}
+
+/// The window the app runs in, from inside it ([Ui::window], [Cx::window]), as AppKit's
+/// `NSWindow` has it: the OS does what the app asks after the event or the frame, and tells the
+/// outcome as [Event::Window]; [Window] asks the same from outside. An overlay
+/// ([Config::overlay]) keeps to its anchor: only its title changes.
+#[derive(Debug, Default)]
+pub struct WindowControl {
+  pub(crate) asked: Vec<Control>,
+  /// The title asked last: asking it again is nothing new, so a view may ask every frame.
+  title: Option<String>,
+  pub(crate) state: WindowState,
+  /// The view read the state since the last frame: a change redraws it.
+  pub(crate) read: Cell<bool>,
+}
+
+impl WindowControl {
+  /// The window as the OS last told ([WindowState]); a view that reads it is drawn again when it
+  /// changes.
+  pub fn state(&self) -> WindowState {
+    self.read.set(true);
+    self.state
+  }
+
+  /// The window's title from now on, as SwiftUI's `.navigationTitle`; a unified window's
+  /// [TitleBar] follows. Asking the title asked last is nothing new, so a view may ask every
+  /// frame.
+  pub fn set_title(&mut self, title: impl Into<String>) {
+    let title = title.into();
+    if self.title.as_ref() != Some(&title) {
+      self.title = Some(title.clone());
+      self.asked.push(Control::Title(title));
+    }
+  }
+
+  /// Centres the window on its screen, as AppKit's `center()` (a little above the middle there,
+  /// the middle of the work area elsewhere). Nothing while minimized, zoomed or in full screen,
+  /// nor on Wayland, where the compositor places windows.
+  pub fn center(&mut self) {
+    self.asked.push(Control::Center);
+  }
+
+  /// Moves the window's top-left corner to `at` ([WindowState::position]), as AppKit's
+  /// `setFrameTopLeftPoint`. Nothing while minimized, zoomed or in full screen, nor on Wayland.
+  pub fn set_position(&mut self, at: Point) {
+    self.asked.push(Control::Position(at));
+  }
+
+  /// Minimizes the window into the Dock or the taskbar, as AppKit's `miniaturize`;
+  /// [Window::front] brings it back.
+  pub fn minimize(&mut self) {
+    self.asked.push(Control::Minimize);
+  }
+
+  /// Zooms the window to fill the screen (maximizes it), or back to its size before, as AppKit's
+  /// `zoom`, the window's green button. Nothing for a fixed window ([Config::fixed]).
+  pub fn zoom(&mut self) {
+    self.asked.push(Control::Zoom);
+  }
+
+  /// Takes the window into full screen, or out of it, as AppKit's `toggleFullScreen` (macOS a
+  /// Space of its own; Windows the whole monitor, no frame or taskbar; Linux the window
+  /// manager's). Nothing for a fixed window ([Config::fixed]).
+  pub fn toggle_full_screen(&mut self) {
+    self.asked.push(Control::FullScreen);
+  }
+
+  /// Asks `c` for an app outside the window ([Window]), as the app itself would.
+  pub(crate) fn ask(&mut self, c: Control) {
+    match c {
+      Control::Title(t) => self.set_title(t),
+      c => self.asked.push(c),
+    }
+  }
+
+  /// The OS tells the window's state: whether it is new.
+  pub(crate) fn told(&mut self, s: WindowState) -> bool {
+    std::mem::replace(&mut self.state, s) != s
   }
 }
 
@@ -212,5 +388,29 @@ mod tests {
     assert_eq!(Anchor::Top(20.0).offset(area, size), Point::new(400.0, 20.0));
     assert_eq!(Anchor::Bottom(20.0).offset(area, size), Point::new(400.0, 540.0));
     assert_eq!(Anchor::Center.offset(area, size), Point::new(400.0, 280.0));
+  }
+
+  /// The most is never under the initial size, as the least is never over it.
+  #[test]
+  fn the_max_size_holds_the_initial_one() {
+    let cfg = Config::new("", 400.0, 300.0);
+    assert_eq!(cfg.max(), None);
+    assert_eq!(cfg.max_size(800.0, 200.0).max(), Some(Size::new(800.0, 300.0)));
+  }
+
+  /// A title asked again, from the view or from outside, is nothing new; the rest always are.
+  #[test]
+  fn a_title_asked_again_is_nothing_new() {
+    let mut w = WindowControl::default();
+    w.set_title("A");
+    w.ask(Control::Title("A".into()));
+    w.zoom();
+    w.ask(Control::Zoom);
+    w.set_title("B");
+    let t = |s: &str| Control::Title(s.into());
+    assert_eq!(w.asked, [t("A"), Control::Zoom, Control::Zoom, t("B")]);
+    assert!(!w.read.get());
+    w.state();
+    assert!(w.read.get());
   }
 }

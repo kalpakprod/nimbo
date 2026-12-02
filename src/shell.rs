@@ -3,31 +3,41 @@
 //! The app around the windows: an event loop that runs with no window ([app]), windows opened and
 //! closed on demand ([Main::open]), each with its own runtime, where the app shows besides them
 //! ([Presence]), and the way other threads reach the main thread ([Proxy]).
-//! An example's window ([crate::run_example]) is one window on top of it, quitting when it closes.
 //!
 //! Everything here runs on the main thread: [Main] is its token, given to the start closure, to
 //! [Proxy]'s closures and to the callbacks, and never leaves it. Each OS implements it in
 //! `platform/<os>` (macOS: `shell.rs`; Windows and Linux: `app/shell.rs`); what they keep alike
-//! (each window's app type and close callback, the reopen and quit hooks, the app's one instance
-//! that [Main::serve] keeps) is kept here.
+//! (each window's app type and close callback, the reopen, open and quit hooks, the app's one
+//! instance that [Main::serve] keeps, the count on its icon) is kept here.
 
 use std::any::TypeId;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::marker::PhantomData;
+use std::mem::replace;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::geom::Point;
 pub use crate::info::{AppInfo, Presence};
-use crate::instance::{Command, Instance, OPEN, QUIT};
+use crate::instance::{Instance, Message, OPEN, QUIT};
 use crate::locale::{self, Locale, Localizations};
+#[cfg(doc)]
+use crate::open::OPEN_ARG;
+use crate::open::{self, Opened};
 #[cfg(any(windows, target_os = "linux"))]
 use crate::platform;
 use crate::platform::shell as imp;
 use crate::system::{self, Change};
 pub use crate::window::Anchor;
-use crate::{App, Commands, Config, Event, paste, runloop};
+#[cfg(doc)]
+use crate::window::WindowControl;
+use crate::window::{Control, WindowState};
+use crate::{
+  Alert, AlertAnswer, App, ColorScheme, Commands, Config, Error, Event, defaults, paste, paths,
+  runloop,
+};
 
 /// Runs the event loop with no window: `start` opens what the app needs (windows, a
 /// [crate::tray::Tray], [crate::hotkey::Hotkeys]), then the loop runs until [Main::quit].
@@ -39,7 +49,12 @@ use crate::{App, Commands, Config, Event, paste, runloop};
 /// from the loop and the process exits after it, so `app` does not return. After [Main::quit]
 /// the hook runs once the loop has stopped, then `app` returns.
 pub fn app(info: AppInfo, start: impl FnOnce(&mut Main)) {
-  running(|| imp::run(&info, start));
+  defaults::start(paths::config_dir(info.id).join("settings.json"));
+  running(|| {
+    // What the command line opens, kept for [Main::on_open].
+    opened_with(&mut Main::here(), open::args(std::env::args_os()));
+    imp::run(&info, start);
+  });
 }
 
 /// Runs the loop ([runloop]): [Proxy]'s work runs only in the loop it was posted to.
@@ -48,32 +63,47 @@ fn running(run: impl FnOnce()) {
     HOOKS.take();
     run();
     system::unwatch();
+    defaults::finish();
     HOOKS.take();
   });
 }
 
 pub(crate) type OnMain = Box<dyn FnOnce(&mut Main)>;
 /// The app's answer to an item of its own chosen in the menu bar, by the action's number.
-pub(crate) type OnChosen = Box<dyn FnMut(&mut Main, usize)>;
+type OnChosen = Box<dyn FnMut(&mut Main, usize)>;
 type OnReopen = Box<dyn FnMut(&mut Main)>;
-type OnCommand = Box<dyn FnMut(&mut Main, &Command)>;
+type OnOpen = Box<dyn FnMut(&mut Main, &[Opened])>;
+type OnMessage = Box<dyn FnMut(&mut Main, &Message)>;
 type OnChange = Box<dyn FnMut(&mut Main, Change)>;
+/// A system alert's answer with no window: the number of the button chosen, or none, and the
+/// check box.
+pub(crate) type OnAlert = Box<dyn FnOnce(Option<usize>, bool)>;
 
-/// What every platform's loop keeps alike: the open windows by id, each with its app's type and
-/// close callback, the reopen and quit hooks, and the instance served with its handler, the
-/// commands that came while one runs, the activation token of the one it handles (and whether a
-/// window used it), and the hook of the system's changes with those that came while it runs.
+/// What every platform's loop keeps alike: the open windows by id with their app's type and close
+/// callback, the reopen and quit hooks, the open hook with the batches it has yet to see and
+/// whether it runs, the instance served with its handler, the messages that came while one runs,
+/// the activation token of the one it handles (and whether a window used it), the hook of the
+/// system's changes and those that came meanwhile, the app icon's count, the alerts with no window
+/// waiting to show, and the answer to the menu bar's items with those chosen while it runs.
 #[derive(Default)]
 struct Hooks {
   windows: Vec<(u64, TypeId, Option<OnMain>)>,
   reopen: Option<OnReopen>,
+  open: Option<OnOpen>,
+  opened: VecDeque<Vec<Opened>>,
+  opening: bool,
   quit: Option<OnMain>,
   instance: Option<Instance>,
-  command: Option<OnCommand>,
-  queued: Option<VecDeque<Command>>,
+  command: Option<OnMessage>,
+  queued: Option<VecDeque<Message>>,
   token: Option<(String, bool)>,
   change: Option<OnChange>,
   changes: Option<VecDeque<Change>>,
+  badge: Option<u32>,
+  /// The alerts with no window asked for ([Main::alert]), until the loop shows them.
+  alerts: VecDeque<(Alert<usize>, OnAlert)>,
+  chosen: Option<OnChosen>,
+  picked: Option<VecDeque<usize>>,
 }
 
 thread_local! {
@@ -88,6 +118,11 @@ fn hooks<R>(f: impl FnOnce(&mut Hooks) -> R) -> R {
 /// it, before the window can run app code.
 pub(crate) fn opened(id: u64, ty: TypeId) {
   hooks(|h| h.windows.push((id, ty, None)));
+}
+
+/// Window `id` is open.
+pub(crate) fn is_open(id: u64) -> bool {
+  type_of(id).is_some()
 }
 
 /// The type of window `id`'s app; `None` once it closed.
@@ -123,11 +158,62 @@ pub(crate) fn reopened() {
   hooks(|h| _ = h.reopen.get_or_insert(f));
 }
 
-/// A command came to the instance [Main::serve] keeps: the reopen hook for a bare [OPEN], then
-/// the handler, the command's activation token kept meanwhile, then [Main::quit] for [QUIT]. One
+/// The OS opened the app with `items` ([Main::on_open]): its open hook runs with them, after the
+/// batches before. While the hook runs (a nested loop up the stack) they wait for it, and with
+/// no hook yet for one.
+pub(crate) fn opened_with(main: &mut Main, items: Vec<Opened>) {
+  if !items.is_empty() {
+    hooks(|h| h.opened.push_back(items));
+  }
+
+  if hooks(|h| replace(&mut h.opening, true)) {
+    return;
+  }
+
+  let next = |h: &mut Hooks| {
+    h.open.as_ref()?;
+    let items = h.opened.pop_front()?;
+    Some((h.open.take()?, items))
+  };
+  while let Some((mut f, items)) = hooks(next) {
+    f(main, &items);
+    // Kept unless it set another.
+    hooks(|h| _ = h.open.get_or_insert(f));
+  }
+
+  hooks(|h| h.opening = false);
+}
+
+/// An item of the app's own was chosen in the menu bar, by its action's number: the answer
+/// [Main::set_commands] set runs with it. One chosen while it runs (in a nested loop: a dialog) is
+/// queued and runs after it, by the bar set by then.
+pub(crate) fn chosen(n: usize) {
+  let busy = hooks(|h| h.picked.as_mut().map(|q| q.push_back(n)).is_some());
+  if busy {
+    return;
+  }
+
+  hooks(|h| h.picked = Some(VecDeque::new()));
+  let mut next = Some(n);
+  while let Some(n) = next {
+    if let Some(mut f) = hooks(|h| h.chosen.take()) {
+      f(&mut Main::here(), n);
+      // Kept unless it set another.
+      hooks(|h| _ = h.chosen.get_or_insert(f));
+    }
+
+    next = hooks(|h| h.picked.as_mut().and_then(VecDeque::pop_front));
+  }
+
+  hooks(|h| h.picked = None);
+}
+
+/// A message came to the instance [Main::serve] keeps: for an [OPEN], the open hook with what it
+/// opens, or the reopen hook when it opens nothing or there is no open hook; then the handler,
+/// the message's activation token kept meanwhile, then [Main::quit] for [QUIT]. One
 /// that comes while another runs (from a nested loop: a dialog, a paste waiting for the portal)
 /// is queued and runs after it. `quit` is [Main::quit], a test's fake in tests.
-fn command(main: &mut Main, cmd: Command, quit: &dyn Fn(&mut Main)) {
+fn command(main: &mut Main, cmd: Message, quit: &dyn Fn(&mut Main)) {
   let busy = hooks(|h| h.queued.as_mut().map(|q| q.push_back(cmd.clone())).is_some());
   if busy {
     return;
@@ -143,11 +229,15 @@ fn command(main: &mut Main, cmd: Command, quit: &dyn Fn(&mut Main)) {
   hooks(|h| h.queued = None);
 }
 
-/// One command, as [command] says.
-fn handle(main: &mut Main, cmd: &Command, quit: &dyn Fn(&mut Main)) {
+/// One message, as [command] says.
+fn handle(main: &mut Main, cmd: &Message, quit: &dyn Fn(&mut Main)) {
   hooks(|h| h.token = cmd.token.clone().map(|t| (t, false)));
   if cmd.name == OPEN {
-    reopened();
+    if cmd.opened.is_empty() || hooks(|h| h.open.is_none()) {
+      reopened();
+    }
+
+    opened_with(main, cmd.opened.clone());
   }
 
   if let Some(mut f) = hooks(|h| h.command.take()) {
@@ -207,27 +297,38 @@ fn deliver(main: &mut Main, change: Change, send: SendFn, post: PostFn) {
 }
 
 /// Sends `change` to the windows `ids` still open; those busy are tried again after
-/// [system::RETRY], until they take it or close.
+/// [RETRY], until they take it or close.
 fn retry(ids: Vec<u64>, change: Change, send: SendFn, post: PostFn) {
   let open = windows();
   let ids = ids.into_iter().filter(|id| open.contains(id));
   let missed: Vec<_> = ids.filter(|&id| send(id, Event::System(change)).is_none()).collect();
   if !missed.is_empty() {
-    post(system::RETRY, Box::new(move || retry(missed, change, send, post)));
+    post(RETRY, Box::new(move || retry(missed, change, send, post)));
   }
 }
 
-/// Redraws the windows `ids` still open; those busy are tried again after [system::RETRY].
+/// A window busy up the stack is tried again after this.
+const RETRY: Duration = Duration::from_millis(100);
+
+/// Redraws the windows `ids` still open; those busy are tried again after [RETRY].
 fn redraw(ids: Vec<u64>) {
   let open = windows();
   let ids = ids.into_iter().filter(|id| open.contains(id));
   let busy: Vec<_> = ids.filter(|&id| !imp::with_app(id, &mut |_| {})).collect();
   if !busy.is_empty() {
-    post(system::RETRY, Box::new(move || redraw(busy)));
+    post(RETRY, Box::new(move || redraw(busy)));
   }
 }
 
-/// The activation token of the command being handled, for a window that shows or comes to the
+/// Shows the first alert with no window waiting ([Main::alert]): from the loop's own work, outside
+/// any callback's borrow, as AppKit's and Windows' alerts run a modal loop until they close.
+fn show_alert() {
+  if let Some((alert, done)) = hooks(|h| h.alerts.pop_front()) {
+    imp::alert(alert, done);
+  }
+}
+
+/// The activation token of the message being handled, for a window that shows or comes to the
 /// front meanwhile: used by it.
 #[cfg_attr(
   not(any(test, target_os = "linux")),
@@ -241,35 +342,27 @@ pub(crate) fn token() -> Option<String> {
   })
 }
 
-/// The app ends: its quit hook runs (once), a paste's clipboard comes back ([crate::paste]),
-/// then the platform's `close` closes each window.
+/// [Main::set_badge] with the platform's `apply`, a fake in tests: called only with a change.
+fn set_badge(count: Option<u32>, apply: fn(Option<u32>)) {
+  let count = count.filter(|&n| n > 0);
+  if hooks(|h| std::mem::replace(&mut h.badge, count)) != count {
+    apply(count);
+  }
+}
+
+/// The app ends: its quit hook runs (once), a paste's clipboard comes back ([crate::paste]), the
+/// settings are written ([crate::defaults]), then the platform's `close` closes each window.
 pub(crate) fn finish(close: impl Fn(u64)) {
   if let Some(f) = hooks(|h| h.quit.take()) {
     f(&mut Main::here());
   }
 
   paste::finish();
+  defaults::finish();
 
   for id in windows() {
     close(id);
   }
-}
-
-/// One window running `app` with the loop around it, which ends when the window closes or the
-/// app quits: [crate::run_example] without `--shot`.
-pub(crate) fn window(cfg: &Config, app: Box<dyn App>) {
-  let exe = std::env::current_exe().ok();
-  let stem = exe.as_ref().and_then(|p| Some(p.file_stem()?.to_str()?.to_owned()));
-  // The loop runs once per process: the strings live as long as it.
-  let id: &'static str = Box::leak(stem.unwrap_or_else(|| "nimbo".into()).into_boxed_str());
-  let info = AppInfo { id, name: cfg.title, presence: Presence::Regular };
-  locale::provide(cfg.localizations);
-  running(|| {
-    imp::run(&info, |_| {
-      let id = imp::open(cfg, app, TypeId::of::<()>());
-      on_close(id, Box::new(Main::quit));
-    })
-  });
 }
 
 /// Prints to the console of the command line that started the app, on Windows, where an app
@@ -313,7 +406,55 @@ impl Main {
     imp::set_presence(p);
   }
 
-  /// The language of the app's strings from now on ([crate::locale]), as SwiftUI's
+  /// Asks for the user's attention while the app is in the background, as AppKit's
+  /// `requestUserAttention(_:)`: a call coming in, a long job done. `None`, nothing asked, while
+  /// the app is active or where nothing could show it. It ends as the user comes to the app, or
+  /// with [Main::cancel_attention_request]. As each OS shows it:
+  ///
+  /// - macOS: the Dock icon bounces, once for [UserAttentionType::Informational], until the app is
+  ///   active for [UserAttentionType::Critical].
+  /// - Windows: the taskbar buttons of the windows open flash (`FlashWindowEx`), a few times or
+  ///   until a window comes to the front, and stay lit till then. A tray app with no window:
+  ///   `None`.
+  /// - Linux, both kinds alike: GNOME shows "… is ready" for the windows open, from X11's urgency
+  ///   hint, or on Wayland from a request to come to the front (`xdg-activation`), which a cancel
+  ///   can't take back; Unity's launcher entry for `<id>.desktop` ([AppInfo::id]) turns urgent for
+  ///   the docks that read it.
+  pub fn request_attention(&mut self, kind: UserAttentionType) -> Option<AttentionRequest> {
+    imp::request_attention(kind).map(AttentionRequest)
+  }
+
+  /// Ends `request` ([Main::request_attention]) before the user comes to the app: the bouncing,
+  /// flashing and marks stop, unless another request still open keeps them. Nothing for one that
+  /// ended already.
+  pub fn cancel_attention_request(&mut self, request: AttentionRequest) {
+    imp::cancel_attention_request(request.0);
+  }
+
+  /// The count on the app's icon, Telegram's unread messages: `None` shows none, nor does 0, on
+  /// every OS (SwiftUI's `badge(_:)` and Electron's `setBadgeCount` hide a zero, as Linux's docks
+  /// do; only macOS's Dock would draw one, as a label). App-wide, until changed or the app ends, as
+  /// the OS draws it:
+  ///
+  /// - macOS: the Dock's red badge on the app's icon (`NSDockTile.badgeLabel`), the number whole; a
+  ///   [Presence::Accessory] app has it only while its Dock icon shows.
+  /// - Windows: an overlay on the taskbar button of each window but an overlay ([Config::overlay]),
+  ///   those opened later too (`ITaskbarList3::SetOverlayIcon`): a red disc with the number in
+  ///   white, "99+" past 99, drawn at the small icon's size for the window's DPI, which Narrator
+  ///   reads as "3 new notifications". The taskbar has no place for an app with no window (a tray
+  ///   app): it shows nothing; nor does the taskbar with badges turned off (Settings ▸
+  ///   Personalization ▸ Taskbar ▸ Taskbar behaviors).
+  /// - Linux: Unity's launcher API, the `com.canonical.Unity.LauncherEntry` `Update` signal for
+  ///   `application://<id>.desktop` ([AppInfo::id]), which Ubuntu's dock (Dash to Dock), KDE
+  ///   Plasma's task manager and Plank draw on the app's icon. They find the icon by the app's
+  ///   launcher entry, `<id>.desktop`, and match its windows to it: a package installs the entry, a
+  ///   bare binary or an AppImage writes it with [crate::desktop::install]. GNOME without a dock
+  ///   extension shows nothing.
+  pub fn set_badge(&mut self, count: Option<u32>) {
+    set_badge(count, imp::set_badge);
+  }
+
+  /// The language of the app's strings from now on ([crate::t!]), as SwiftUI's
   /// `.environment(\.locale, …)` on every window: each redraws in it, one busy up the stack (the
   /// caller's own) a moment later. [Locale::System] by default. Menus and dialogs the OS draws
   /// keep the language the app started in.
@@ -322,7 +463,7 @@ impl Main {
     redraw(windows());
   }
 
-  /// The app's catalogs ([crate::locale]) from now on, as a window's [Config::localizations]
+  /// The app's catalogs ([crate::t!]) from now on, as a window's [Config::localizations]
   /// gives them: for strings shown before any window opens, a menu-bar app's tray menu. Empty,
   /// the English texts again.
   pub fn set_localizations(&mut self, catalogs: Localizations) {
@@ -330,35 +471,72 @@ impl Main {
     redraw(windows());
   }
 
+  /// The app's light or dark from now on, as SwiftUI's `.preferredColorScheme` on every window
+  /// and Electron's `nativeTheme.themeSource`: `Some` holds it whatever the OS's setting, `None`
+  /// follows the OS's again (the default). Every window's appearance takes it ([Event::Appearance],
+  /// so [crate::Theme::system] and the windows that follow the system), and so do the parts the
+  /// OS draws, as each OS lets an app: macOS all (`NSApp.appearance`: title bars, menus, the
+  /// tray's, panels and alerts); Windows the title bars and the menus, the tray's too (through
+  /// uxtheme's undocumented dark mode, where Windows 10 1809 or later has it), not the file
+  /// dialog nor the alert; Linux what GTK draws (its dark preference: context menus, alerts, the
+  /// title bar on Wayland), not the tray's menu nor the file panel, which other processes draw.
+  /// A window's own theme ([crate::Ui::set_theme]) stays its own.
+  pub fn set_color_scheme(&mut self, scheme: Option<ColorScheme>) {
+    imp::set_color_scheme(scheme);
+  }
+
   /// `f` runs when the app is opened again while it runs (macOS: the Dock icon, Finder,
   /// Spotlight, `open`) and when a second launch sends [OPEN] to the instance [Main::serve]
-  /// keeps (Windows and Linux start a second process): a menu-bar app shows its settings.
+  /// keeps (Windows and Linux start a second process): a menu-bar app shows its settings. A
+  /// minimized window comes back from the Dock with or without it, as from the taskbar.
   pub fn on_reopen(&mut self, f: impl FnMut(&mut Main) + 'static) {
     hooks(|h| h.reopen = Some(Box::new(f)));
   }
 
+  /// `f` runs with the files and links the OS opens the app with, a batch at a time (replacing an
+  /// earlier one), as SwiftUI's `onOpenURL` and AppKit's `application(_:open:)`: documents
+  /// double-clicked or picked in "Open With", files dropped on the app's icon, a link of one of
+  /// its schemes. Those the app was launched with come once it is set, from the loop after
+  /// `start`; a batch that comes while `f` runs (from a nested loop) waits for it.
+  ///
+  /// macOS hands them to the app that runs (`application:openURLs:`), at launch too, for the
+  /// document types and URL schemes its `Info.plist` declares ([crate::desktop] names the keys).
+  /// Windows and Linux start a process with them on its command line after [OPEN_ARG], as
+  /// [crate::desktop::install] registers the app: the first launch's come here, a second one
+  /// hands its own to the running instance with [crate::instance::OPEN] ([Main::serve]), where
+  /// `f` runs with them in place of [Main::on_reopen]'s hook, with the launch's activation token.
+  pub fn on_open(&mut self, f: impl FnMut(&mut Main, &[Opened]) + 'static) {
+    hooks(|h| h.open = Some(Box::new(f)));
+    if hooks(|h| !h.opened.is_empty()) {
+      self.proxy().post(|main| opened_with(main, Vec::new()));
+    }
+  }
+
   /// Serves the app's one instance ([crate::instance::claim]) until the loop ends, keeping it
-  /// and its lock (replacing an earlier one): `f` runs on the main thread with each command
+  /// and its lock (replacing an earlier one): `f` runs on the main thread with each message
   /// another process sends ([crate::instance::send]), one at a time; a bare [OPEN] runs
   /// [Main::on_reopen]'s hook first, and [QUIT] quits after it ([Main::quit]: the app's cleanup
   /// is in [Main::on_quit]). While they run, a window [Main::open] shows or [Window::front] brings
-  /// forward comes to the front with the command's activation token (Linux; Windows lets it
+  /// forward comes to the front with the message's activation token (Linux; Windows lets it
   /// through the sender). `Err` when its thread can't start.
   pub fn serve(
     &mut self,
     mut instance: Instance,
-    f: impl FnMut(&mut Main, &Command) + 'static,
+    f: impl FnMut(&mut Main, &Message) + 'static,
   ) -> io::Result<()> {
     let proxy = self.proxy();
     instance.listen(move |cmd| proxy.post(move |main| command(main, cmd, &Main::quit)))?;
-    let f: OnCommand = Box::new(f);
+    let f: OnMessage = Box::new(f);
     hooks(|h| (h.instance, h.command) = (Some(instance), Some(f)));
     Ok(())
   }
 
   /// The menu bar: the standard menus with `commands` in place, `f` running with the action of an
   /// item of theirs chosen (both replace those set before), labels in the language of the catalogs
-  /// given by then. macOS only: elsewhere the windows bind the keys ([App::keymap]).
+  /// given by then. macOS shows it as the app's menu bar, the standard one until then; Windows
+  /// and Linux as the menu bar of each window with a title bar, under it, from then on, in their
+  /// conventions ([Commands]), its shortcuts working in the window as on macOS: a key the window
+  /// didn't use chooses the item it is the shortcut of. Alt and F10 open it.
   pub fn set_commands<A: Clone + 'static>(
     &mut self,
     commands: &Commands<A>,
@@ -370,7 +548,12 @@ impl Main {
         f(main, a.clone());
       }
     };
-    imp::set_commands(&|name| commands.bar(name).0, Box::new(chosen));
+    // Items chosen in the old bar have numbers of their own.
+    hooks(|h| {
+      h.chosen = Some(Box::new(chosen));
+      h.picked.as_mut().map(VecDeque::clear)
+    });
+    imp::set_commands(&|name| commands.bar(name).0);
   }
 
   /// Closes the windows and ends the loop once the work already queued is done: [app] returns.
@@ -398,35 +581,59 @@ impl Main {
     imp::terminating()
   }
 
-  /// A modal alert with an OK button, in front of every app, that returns once the user closes
-  /// it: what failed where no window or terminal shows it (a menu bar app that can't start).
-  /// macOS an `NSAlert` (the app activated for it), Windows a `MessageBoxW`, Linux a GTK message
-  /// dialog; printed to stderr where no dialog shows (GTK not loaded). Tests can't reach it: it
-  /// waits for the user.
-  pub fn alert(&mut self, title: &str, message: &str) {
-    imp::alert(title, message);
+  /// Shows `alert` with no window, in front of every app (the app activated for it), once the
+  /// work already queued is done; `f` runs with its answer, the loop running meanwhile: what
+  /// failed where no window or terminal shows it (a menu bar app that can't start:
+  /// `main.alert(a, |main, _| main.quit())`), or a question with no window to ask over. In a
+  /// window, [Alert::show] asks over it. macOS an app-modal `NSAlert`, Windows a task dialog,
+  /// Linux a GTK message dialog; printed to stderr where none shows (GTK not loaded), answered
+  /// as closed with no button. The harness can't reach it.
+  pub fn alert<A: 'static>(
+    &mut self,
+    alert: Alert<A>,
+    f: impl FnOnce(&mut Main, AlertAnswer<A>) + 'static,
+  ) {
+    let shown = alert.tagged();
+    let done: OnAlert = Box::new(move |button, on| f(&mut Main::here(), alert.answer(button, on)));
+    hooks(|h| h.alerts.push_back((shown, done)));
+    imp::post(Duration::ZERO, Box::new(show_alert));
   }
 
   /// Watches the system's changes of `kinds` (besides those watched already) until the loop
   /// ends ([crate::system]): each, a burst of one kind coalesced into one, runs `f` on the main
-  /// thread (replacing an earlier one), then reaches every open window as [Event::System]. `Err`
-  /// names the kinds the OS refused; the rest are watched. A kind registered off the main thread
-  /// (macOS's audio, whose first call costs tens of milliseconds) or refused later (a sound
-  /// server's subscription) can't come back here: it goes to stderr and is no longer watched,
-  /// so a later call tries again.
+  /// thread (replacing an earlier one), then reaches every open window as [Event::System].
+  /// [Error::System] names the kinds the OS refused; the rest are watched. A kind registered off
+  /// the main thread (macOS's audio, whose first call costs tens of milliseconds) or refused later
+  /// (a sound server's subscription) can't come back here: it goes to stderr and is no longer
+  /// watched, so a later call tries again.
   pub fn watch(
     &mut self,
     kinds: &[Change],
     f: impl FnMut(&mut Main, Change) + 'static,
-  ) -> Result<(), String> {
+  ) -> Result<(), Error> {
     hooks(|h| h.change = Some(Box::new(f)));
-    system::watch(kinds, |change| changed(&mut Main::here(), change))
+    system::watch(kinds, |change| changed(&mut Main::here(), change)).map_err(Error::System)
   }
 
   pub fn proxy(&self) -> Proxy {
     Proxy(())
   }
 }
+
+/// How strongly [Main::request_attention] asks, as AppKit's
+/// `NSApplication.RequestUserAttentionType` (Tauri's `UserAttentionType`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UserAttentionType {
+  /// Until the user comes to the app: a call, an alarm, a question the app waits on.
+  Critical,
+  /// Once: a download or an export done.
+  Informational,
+}
+
+/// An attention request open ([Main::request_attention]), for [Main::cancel_attention_request]:
+/// `Send`, so a thread that asked can cancel it through a [Proxy].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttentionRequest(pub(crate) i64);
 
 /// A window's id: `Send`, for a [Proxy] closure to find the window again ([Main::window]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -470,6 +677,43 @@ impl<A: App + 'static> Window<A> {
   /// [Window::front] shows it again. How an overlay goes away.
   pub fn hide(&self) {
     imp::hide(self.id.0);
+  }
+
+  /// The window as the OS last told it ([WindowState]); `None` when it is closed, or busy further
+  /// up the stack (from inside its own event or view, where [crate::Ui::window] has it).
+  pub fn state(&self) -> Option<WindowState> {
+    imp::state(self.id.0)
+  }
+
+  /// The window's title from now on ([WindowControl::set_title]), until its view asks for
+  /// another.
+  pub fn set_title(&self, title: impl Into<String>) {
+    imp::control(self.id.0, Control::Title(title.into()));
+  }
+
+  /// Centres the window on its screen ([WindowControl::center]).
+  pub fn center(&self) {
+    imp::control(self.id.0, Control::Center);
+  }
+
+  /// Moves the window's top-left corner to `at` ([WindowControl::set_position]).
+  pub fn set_position(&self, at: Point) {
+    imp::control(self.id.0, Control::Position(at));
+  }
+
+  /// Minimizes the window ([WindowControl::minimize]); [Window::front] brings it back.
+  pub fn minimize(&self) {
+    imp::control(self.id.0, Control::Minimize);
+  }
+
+  /// Zooms the window to fill the screen, or back ([WindowControl::zoom]).
+  pub fn zoom(&self) {
+    imp::control(self.id.0, Control::Zoom);
+  }
+
+  /// Takes the window into full screen, or out of it ([WindowControl::toggle_full_screen]).
+  pub fn toggle_full_screen(&self) {
+    imp::control(self.id.0, Control::FullScreen);
   }
 
   /// Closes the window: its runtime and app are dropped, its close callback runs.
@@ -584,7 +828,7 @@ mod tests {
     assert_eq!(ran.get(), 3);
   }
 
-  /// A command runs the handler with its token kept meanwhile; a bare "open" the reopen hook
+  /// A message runs the handler with its token kept meanwhile; a bare "open" the reopen hook
   /// first, with the token too; "quit" quits after the handler.
   #[test]
   fn commands_run_their_handler_with_the_token() {
@@ -593,7 +837,7 @@ mod tests {
     Main::here().on_reopen(move |_| s.borrow_mut().push(format!("reopen {:?}", token())));
     let s = seen.clone();
     let f =
-      move |_: &mut Main, c: &Command| s.borrow_mut().push(format!("{} {:?}", c.name, token()));
+      move |_: &mut Main, c: &Message| s.borrow_mut().push(format!("{} {:?}", c.name, token()));
     hooks(|h| h.command = Some(Box::new(f)));
     let s = seen.clone();
     let quit = move |_: &mut Main| s.borrow_mut().push("quits".into());
@@ -613,13 +857,33 @@ mod tests {
     HOOKS.take();
   }
 
-  /// A command that comes while the handler runs (a nested loop dispatches it) waits for it,
+  /// A menu bar item chosen while the app's answer runs (in a nested loop) runs after it, and
+  /// the answer is kept for the next.
+  #[test]
+  fn a_choice_during_the_answer_runs_after_it() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    let f = move |_: &mut Main, n: usize| {
+      if n == 1 {
+        chosen(2);
+      }
+
+      s.borrow_mut().push(n);
+    };
+    hooks(|h| h.chosen = Some(Box::new(f)));
+    chosen(1);
+    chosen(3);
+    assert_eq!(*seen.borrow(), [1, 2, 3]);
+    HOOKS.take();
+  }
+
+  /// A message that comes while the handler runs (a nested loop dispatches it) waits for it,
   /// then runs with its own token; the first keeps its token meanwhile.
   #[test]
   fn a_command_during_the_handler_runs_after_it() {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let s = seen.clone();
-    let f = move |main: &mut Main, c: &Command| {
+    let f = move |main: &mut Main, c: &Message| {
       if c.name == "first" {
         command(main, cmd("second", Some("t2")), &|_| {});
       }
@@ -630,6 +894,58 @@ mod tests {
     command(&mut Main::here(), cmd("first", Some("t1")), &|_| {});
     assert_eq!(*seen.borrow(), [r#"first Some("t1")"#, r#"second Some("t2")"#]);
     assert_eq!(token(), None);
+    HOOKS.take();
+  }
+
+  /// The launch's items wait for the hook; a batch that comes while it runs waits for it, then
+  /// runs with the hook it set meanwhile.
+  #[test]
+  fn opened_batches_wait_for_the_hook() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let url = |u: &str| Opened::Url(u.into());
+    opened_with(&mut Main::here(), vec![url("a://1"), url("a://2")]);
+    opened_with(&mut Main::here(), Vec::new());
+    assert_eq!(hooks(|h| h.opened.len()), 1, "kept, the empty one not");
+
+    let s = seen.clone();
+    let f = move |main: &mut Main, items: &[Opened]| {
+      s.borrow_mut().push(format!("first {items:?}"));
+      if items.len() == 2 {
+        opened_with(main, vec![url("a://3")]);
+        let second = s.clone();
+        main.on_open(move |_, items| second.borrow_mut().push(format!("second {items:?}")));
+        s.borrow_mut().push("first done".into());
+      }
+    };
+    hooks(|h| h.open = Some(Box::new(f)));
+    opened_with(&mut Main::here(), Vec::new());
+
+    let want = [r#"first [Url("a://1"), Url("a://2")]"#, "first done", r#"second [Url("a://3")]"#];
+    assert_eq!(*seen.borrow(), want);
+    assert!(hooks(|h| h.opened.is_empty() && !h.opening));
+    HOOKS.take();
+  }
+
+  /// A second launch's "open" with items runs the open hook with its token, not the reopen
+  /// hook; without an open hook, the reopen hook, and the items wait.
+  #[test]
+  fn an_open_message_with_items_runs_the_open_hook() {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let s = seen.clone();
+    Main::here().on_reopen(move |_| s.borrow_mut().push("reopen".to_string()));
+    let items = vec![Opened::Url("myapp://x".into())];
+    let open = Message { opened: items.clone(), ..cmd(OPEN, Some("t")) };
+    command(&mut Main::here(), open.clone(), &|_| {});
+    assert_eq!(*seen.borrow(), ["reopen"]);
+    assert_eq!(hooks(|h| h.opened.len()), 1);
+
+    hooks(|h| h.opened.clear());
+    let s = seen.clone();
+    let f = move |_: &mut Main, i: &[Opened]| s.borrow_mut().push(format!("{i:?} {:?}", token()));
+    hooks(|h| h.open = Some(Box::new(f)));
+    command(&mut Main::here(), open, &|_| {});
+    command(&mut Main::here(), cmd(OPEN, None), &|_| {});
+    assert_eq!(*seen.borrow(), ["reopen", r#"[Url("myapp://x")] Some("t")"#, "reopen"]);
     HOOKS.take();
   }
 
@@ -703,9 +1019,9 @@ mod tests {
     BUSY.set(2);
     deliver(&mut Main::here(), Change::Lid, send_busy, post_later);
     assert_eq!(SEEN.take(), ["1 System(Lid)", "2 System(Lid)"]);
-    assert_eq!(run_posted(), [system::RETRY]);
+    assert_eq!(run_posted(), [RETRY]);
     assert_eq!(SEEN.take(), ["2 System(Lid)"], "still busy");
-    assert_eq!(run_posted(), [system::RETRY]);
+    assert_eq!(run_posted(), [RETRY]);
     assert_eq!(SEEN.take(), ["2 System(Lid)"], "taken");
     assert!(POSTED.with_borrow(Vec::is_empty));
 
@@ -730,7 +1046,19 @@ mod tests {
     HOOKS.take();
   }
 
-  fn cmd(name: &str, token: Option<&str>) -> Command {
-    Command { name: name.into(), token: token.map(Into::into) }
+  /// The count goes to the platform only as it changes, a zero as none.
+  #[test]
+  fn the_badge_goes_out_as_it_changes() {
+    for c in [Some(3), Some(3), Some(0), None, Some(12)] {
+      set_badge(c, |c| seen(format!("{c:?}")));
+    }
+
+    assert_eq!(SEEN.take(), ["Some(3)", "None", "Some(12)"]);
+    assert_eq!(hooks(|h| h.badge), Some(12));
+    HOOKS.take();
+  }
+
+  fn cmd(name: &str, token: Option<&str>) -> Message {
+    Message { name: name.into(), token: token.map(Into::into), opened: Vec::new() }
   }
 }

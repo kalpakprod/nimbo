@@ -9,6 +9,10 @@
 //! open submenus. The menu closes from the main queue after `menuDidClose:`, where AppKit forbids
 //! changing the menu, and after the chosen item's action, which still finds its id: the app's
 //! `on_close` runs and the menu that waited is built.
+//!
+//! Once the app takes clicks ([crate::tray::Tray::on_click]) the item has no menu: its button
+//! acts on a click, a left one going to the app with the button's window's frame, a right one
+//! (or with Control) opening the menu under it.
 
 use std::cell::RefCell;
 use std::ptr::null_mut;
@@ -18,9 +22,12 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+  AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
-  NSBezierPath, NSCellImagePosition, NSColor, NSControlStateValueOn, NSEventModifierFlags, NSFont,
+  NSAppearanceCustomization, NSApplication, NSBezierPath, NSCellImagePosition, NSColor,
+  NSControlStateValueOn, NSEventMask, NSEventModifierFlags, NSEventType, NSFont,
   NSFontWeightRegular, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
   NSVariableStatusItemLength, NSWindingRule,
 };
@@ -32,9 +39,12 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 
 use super::super::mtm;
+use super::super::panel::to_points;
 use super::menu::{chooses, fill, update};
+use crate::Menu;
+use crate::geom::Rect;
 use crate::svg::flatten;
-use crate::tray::{Menu, Set, State, TrayIcon};
+use crate::tray::{Set, State, TrayIcon, window};
 
 /// The menu bar's icon box, in points.
 const SIZE: NSSize = NSSize::new(18.0, 18.0);
@@ -62,6 +72,23 @@ impl Drop for Inner {
 
 #[derive(Clone)]
 pub struct Tray(Rc<Inner>);
+
+thread_local! {
+  /// The trays made, for [follow_app].
+  static TRAYS: RefCell<Vec<Weak<Inner>>> = RefCell::default();
+}
+
+/// Each tray's menu in the app's light or dark ([crate::Main::set_color_scheme]), not the menu
+/// bar's it would inherit; set before it opens, as AppKit reads it as the click comes.
+pub(crate) fn follow_app() {
+  let look = NSApplication::sharedApplication(mtm()).appearance();
+  TRAYS.with_borrow_mut(|all| {
+    all.retain(|t| t.strong_count() > 0);
+    for t in all.iter().filter_map(Weak::upgrade) {
+      t.menu.setAppearance(look.as_deref());
+    }
+  });
+}
 
 define_class!(
   // SAFETY: NSObject has no subclassing requirements; we implement only delegate methods.
@@ -103,6 +130,31 @@ define_class!(
   }
 
   impl Delegate {
+    /// A click on the icon once the app takes clicks ([Tray::clicks]): a right one, or a left one
+    /// with Control, opens the menu; a left one goes to the app.
+    #[unsafe(method(clicked:))]
+    fn clicked(&self, _sender: Option<&AnyObject>) {
+      let Some(tray) = self.tray() else { return };
+      let event = NSApplication::sharedApplication(tray.0.mtm).currentEvent();
+      let menu = event.is_some_and(|e| {
+        e.r#type() == NSEventType::RightMouseUp
+          || e.modifierFlags().contains(NSEventModifierFlags::Control)
+      });
+      if !menu && tray.0.state.clicks() {
+        let frame = tray.frame().unwrap_or_default();
+        return tray.0.state.clicked(&tray, frame);
+      }
+
+      let Some(button) = tray.0.item.as_ref().and_then(|i| i.button(tray.0.mtm)) else { return };
+      window::close_all();
+      // Under the button, held down while it tracks, as the item's own menu.
+      let h = button.bounds().size.height;
+      let at = NSPoint::new(0.0, if button.isFlipped() { h + 5.0 } else { -5.0 });
+      button.highlight(true);
+      tray.0.menu.popUpMenuPositioningItem_atLocation_inView(None, at, Some(&button));
+      button.highlight(false);
+    }
+
     #[unsafe(method(chosen:))]
     fn chosen(&self, sender: Option<&AnyObject>) {
       let Some(item) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
@@ -150,6 +202,7 @@ impl Tray {
     tooltip: &str,
   ) -> Self {
     let menu = NSMenu::new(mtm);
+    menu.setAppearance(NSApplication::sharedApplication(mtm).appearance().as_deref());
     menu.setAutoenablesItems(false);
     let delegate = Delegate::new(mtm);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -164,6 +217,7 @@ impl Tray {
     };
     let tray = Self(Rc::new(inner));
     *tray.0.delegate.ivars().borrow_mut() = Rc::downgrade(&tray.0);
+    TRAYS.with_borrow_mut(|all| all.push(Rc::downgrade(&tray.0)));
     tray.show_icon();
     tray.set_tooltip(tooltip);
     tray
@@ -207,6 +261,29 @@ impl Tray {
     };
 
     button.setImagePosition(at);
+  }
+
+  /// A left click goes to the app from now on: the item has no menu of its own, its button
+  /// acts on a click of either button ([Delegate::clicked]).
+  pub fn clicks(&self) {
+    let Some(item) = &self.0.item else { return };
+    item.setMenu(None);
+    let Some(button) = item.button(self.0.mtm) else { return };
+    // SAFETY: the delegate lives as long as the tray, `clicked:` takes a sender.
+    unsafe {
+      button.setTarget(Some(&self.0.delegate));
+      button.setAction(Some(sel!(clicked:)));
+    }
+
+    // On the release: a menu tracked from a press's action takes its release, and the button,
+    // still tracking that press, the next one.
+    button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+  }
+
+  /// The status item's frame in screen points: its button's window, the menu bar's height.
+  pub fn frame(&self) -> Option<Rect> {
+    let window = self.0.item.as_ref()?.button(self.0.mtm)?.window()?;
+    Some(to_points(self.0.mtm, window.frame()))
   }
 
   pub fn set_menu(&self, menu: &Menu<usize>) {
@@ -258,7 +335,9 @@ impl Tray {
           held.iter().filter(|(m, _)| !key.is_empty() && mods.contains(*m)).map(|m| m.1).collect();
         let on = if item.state() == NSControlStateValueOn { "on" } else { "off" };
         let enabled = if item.isEnabled() { "enabled" } else { "disabled" };
-        out.push(format!("{pad}{}|{held}{key}|{on}|{enabled}", item.title()));
+        let icon = item.image().map(|i| i.size());
+        let icon = icon.map(|s| format!("|icon {}x{}", s.width, s.height)).unwrap_or_default();
+        out.push(format!("{pad}{}|{held}{key}|{on}|{enabled}{icon}", item.title()));
         if let Some(sub) = item.submenu() {
           walk(&sub, depth + 1, out);
         }

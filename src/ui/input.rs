@@ -12,14 +12,13 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use keyboard_types::Modifiers;
-
 use super::layout::{Node, Tree};
 use super::{Focus, Id, Ui, UiState};
+use crate::Modifiers;
 use crate::app::{Event, MouseButton, Phase};
 use crate::keys::Os;
 use crate::scene::{Point, Rect, Size};
-use crate::ui::{Axes, CoordinateSpace};
+use crate::ui::{Axes, CoordinateSpace, UnitPoint};
 
 /// Time constant of wheel momentum: a wheel step's distance is covered exponentially, 95% of it
 /// in three of these.
@@ -27,6 +26,7 @@ const WHEEL_TAU: f32 = 0.05;
 
 /// A press and release on the same element.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Click {
   pub id: Id,
   pub button: MouseButton,
@@ -41,6 +41,7 @@ pub struct Click {
 
 /// A button held down since it was pressed on `id`.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Press {
   pub id: Id,
   pub button: MouseButton,
@@ -55,6 +56,7 @@ pub struct Press {
 
 /// A scroll container's position, for scrollbars: `offset` of `content` shown in `viewport`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Scroll {
   pub offset: Point,
   pub content: Size,
@@ -77,6 +79,53 @@ pub(super) struct ScrollState {
   pub pending: Point,
   /// When `pending` last moved.
   pub t: Duration,
+  /// Where the content keeps its place ([Ui::default_scroll_anchor]), as its last build said.
+  pub anchor: Option<UnitPoint>,
+  /// Laid out once: the anchor's initial offset is behind it.
+  pub laid: bool,
+  /// `offset` was asked for ([Ui::scroll_to]) since the last layout.
+  pub asked: bool,
+  /// The offset the last layout left, which input and the view move on from.
+  pub at: [f64; 2],
+  /// Per axis, the last layout left the offset at the content's end and nothing moved it back:
+  /// an anchor at that end keeps it there.
+  pub stuck: [bool; 2],
+}
+
+impl ScrollState {
+  /// Per axis, the fraction of the overflow the layout puts the offset at, if the anchor says:
+  /// its own before the first layout; the end while the offset is stuck there and has not
+  /// moved or been asked for since, so the content can grow or shrink under it.
+  pub fn pin(&self) -> [Option<f32>; 2] {
+    let Some(a) = self.anchor else { return [None; 2] };
+    [0, 1].map(|ax| match self.laid {
+      false => Some(a.at(ax)).filter(|&f| f > 0.0),
+      true => {
+        let moved = self.asked || self.offset[ax] != self.at[ax];
+        let held = a.at(ax) >= 1.0 && self.stuck[ax] && !moved;
+        held.then_some(1.0)
+      }
+    })
+  }
+
+  /// Whether the next layout puts the vertical offset where the anchor says ([Self::pin]).
+  pub fn held(&self) -> bool {
+    self.pin()[1].is_some()
+  }
+
+  /// After a layout that left the offset at `off` of at most `max`, from `pin`: it sticks at
+  /// the end (within a pixel's snap) pinned, moved down there or kept there, not clamped there
+  /// as the content shrank under it (a lazy column's guesses replaced, which moves it back
+  /// itself).
+  pub fn laid_out(&mut self, off: [f64; 2], max: [f64; 2], pin: [Option<f32>; 2]) {
+    for ax in 0..2 {
+      let (req, end) = (self.offset[ax], off[ax] >= max[ax] - 1.0);
+      let kept = req == self.at[ax] && self.stuck[ax];
+      self.stuck[ax] = end && (pin[ax].is_some() || req > self.at[ax] || kept);
+    }
+
+    (self.offset, self.at, self.laid, self.asked) = (off, off, true, false);
+  }
 }
 
 /// A key, text or command being delivered to an element in a view pass.
@@ -113,6 +162,14 @@ pub(crate) struct Input {
   pub ended: Option<(Press, Point)>,
   /// The view asked for every pointer move ([super::Ui::track_moves]).
   pub moves: bool,
+  /// The pointer is hidden until the mouse moves ([UiState::hide_pointer]): the runtime shows it
+  /// again at a move, a press or the pointer leaving.
+  pub hidden: bool,
+  /// It was hidden since the platform last asked ([crate::Runtime::take_pointer_hidden]).
+  pub hid: bool,
+  /// Typing into a field leaves the pointer as it is: the OS's setting says so
+  /// ([crate::Runtime::set_hide_pointer_while_typing]).
+  pub typing_shows: bool,
   /// A Control-click is down on the Mac: the right button's until it is let go.
   control: bool,
   scratch: Vec<Id>,
@@ -328,6 +385,14 @@ impl Ui<'_> {
     self.st.input.moves = true;
   }
 
+  /// Hides the pointer until the mouse moves, a press or it leaving, as AppKit's
+  /// `NSCursor.setHiddenUntilMouseMoves` (a video in full screen after a while with no moves):
+  /// over every window on macOS, over this one elsewhere. A text field hides it as a key types
+  /// into it, as the OS's fields do (on Windows as "Hide pointer while typing" says).
+  pub fn hide_pointer_until_mouse_moves(&mut self) {
+    self.st.hide_pointer(false);
+  }
+
   /// Where a secondary press (the right button) on `id` or inside it opens `id`'s context menu,
   /// once a press: as it goes down, or as it is let go when no view saw it down, as AppKit and
   /// GTK open one; on Windows as it is let go (`WM_CONTEXTMENU` follows `WM_RBUTTONUP`, as in
@@ -369,6 +434,14 @@ impl Ui<'_> {
 // MARK: Routing
 
 impl UiState {
+  /// Hides the pointer until the mouse moves; for a key `typing` into a text field, unless the
+  /// OS's setting keeps it then.
+  pub(crate) fn hide_pointer(&mut self, typing: bool) {
+    if !(typing && self.input.typing_shows) {
+      (self.input.hidden, self.input.hid) = (true, true);
+    }
+  }
+
   /// Ends the press without a click: the OS took the pointer mid-press, and the release that
   /// follows isn't the user's. Returns whether there was one.
   pub(crate) fn cancel_press(&mut self) -> bool {
@@ -397,9 +470,10 @@ impl UiState {
   /// scrolling. Returns whether anything a view can show changed.
   pub(crate) fn pointer(&mut self, ev: &Event, now: Duration) -> bool {
     match *ev {
-      // A move with a button held is a drag, which the view follows.
+      // A move with a button held is a drag, which the view follows, or one out of the window.
       Event::MouseMove { pos, .. } => {
-        self.hover_at(Some(pos), false) | self.input.press.is_some() | self.input.moves
+        let out = self.drag_out(pos);
+        self.hover_at(Some(pos), false) | self.input.press.is_some() | self.input.moves | out
       }
       Event::Magnify { pos, .. } | Event::DragOver { pos, .. } | Event::Drop { pos, .. } => {
         self.hover_at(Some(pos), false)
@@ -407,7 +481,14 @@ impl UiState {
       Event::MouseExit | Event::DragExit => self.hover_at(None, false),
       Event::MouseDown { pos, button, clicks, mods } => {
         let mut changed = self.hover_at(Some(pos), false);
-        let top = self.input.hover.first().copied();
+        // A tip's element only shows its tip: the left press is the element's around it, its
+        // own with none (which hides the tip). Other buttons keep the innermost, where a
+        // context menu's owner is found up its parents.
+        let tip = |id| self.last.find(id).is_some_and(|i| self.last.tips.binary_search(&i).is_ok());
+        let left = button == MouseButton::Left;
+        let hover = &self.input.hover;
+        let top = hover.iter().copied().find(|&id| !(left && tip(id))).or(hover.first().copied());
+
         // Another button pressed meanwhile leaves the press to the first one's release.
         if self.input.press.is_none_or(|p| p.button == button) {
           self.input.presses += 1;
@@ -627,7 +708,7 @@ impl UiState {
       // In the container's content, then its offset after showing it.
       let (x, y) = (f64::from(r.x - n.rect.x), f64::from(r.y - n.rect.y));
       let c = [x + n.scroll[0], y + n.scroll[1], r.w.into(), r.h.into()];
-      let off = reveal_offset(n.scroll, n.rect, c);
+      let off = reveal_offset(n.scroll, n.rect, c, [None; 2]);
       let s = self.store.raw::<ScrollState>(n.id);
       (s.offset, s.pending) = (off, Point::default());
       let d = [(off[0] - n.scroll[0]) as f32, (off[1] - n.scroll[1]) as f32];
@@ -654,32 +735,41 @@ impl Ui<'_> {
   /// rows) scrolls to the point.
   pub(crate) fn scroll_exact(&mut self, id: Id, offset: [f64; 2]) {
     let s = self.state::<ScrollState>(id);
-    (s.offset, s.pending) = (offset, Point::default());
+    // Asked before the first layout, it opens there, not at its anchor.
+    (s.offset, s.pending, s.laid, s.asked) = (offset, Point::default(), true, true);
   }
 
-  /// Scrolls `id` the least that shows `r` (in its content: (0, 0) is its top-left corner at
-  /// offset 0), using the last frame's viewport: keeps a caret or a selected row visible.
-  pub fn reveal(&mut self, id: Id, r: Rect) {
-    self.reveal_exact(id, [r.x.into(), r.y.into(), r.w.into(), r.h.into()]);
+  /// Scrolls `id` to show `r` of its content ((0, 0) its top-left at offset 0) by the last frame's
+  /// viewport, as SwiftUI's `ScrollViewProxy.scrollTo(_:anchor:)`: with no `anchor`, the least
+  /// (a caret kept in view); with one, that point of `r` on the viewport's (`UnitPoint::TOP`: its
+  /// top at the top, centred across), as far as the content lets it.
+  pub fn reveal(&mut self, id: Id, r: Rect, anchor: Option<UnitPoint>) {
+    let at = [anchor.map(|a| a.x), anchor.map(|a| a.y)];
+    self.reveal_exact(id, [r.x.into(), r.y.into(), r.w.into(), r.h.into()], at);
   }
 
-  /// [Ui::reveal] of x, y, width and height in `f64`, as [Ui::scroll_exact].
-  pub(crate) fn reveal_exact(&mut self, id: Id, r: [f64; 4]) {
+  /// [Ui::reveal] of x, y, width and height in `f64`, as [Ui::scroll_exact], anchored on each
+  /// axis on its own: the anchor's fraction along it, `None` for the least scroll.
+  pub(crate) fn reveal_exact(&mut self, id: Id, r: [f64; 4], anchor: [Option<f32>; 2]) {
     let Some((off, viewport)) = self.st.scroll_exact(id) else { return };
-    self.scroll_exact(id, reveal_offset(off, viewport, r));
+    self.scroll_exact(id, reveal_offset(off, viewport, r, anchor));
   }
 }
 
-/// The offset of a scroll container showing `viewport` at `off` that moves the least to show
-/// `r`, a rect of its content.
-/// `r` is x, y, width and height, in `f64` as the offset.
-fn reveal_offset(off: [f64; 2], viewport: Rect, r: [f64; 4]) -> [f64; 2] {
-  let fit = |off: f64, lo: f64, len: f64, view: f32| match () {
-    _ if lo < off => lo,
-    _ if lo + len > off + f64::from(view) => (lo + len - f64::from(view)).min(lo),
-    _ => off,
+/// The offset of a scroll container showing `viewport` at `off` that shows `r` (x, y, width and
+/// height of its content): on an axis with no anchor, moving the least; with one, the anchor's
+/// fraction of `r` on the viewport's, not before the content's start (the layout clamps its end).
+fn reveal_offset(off: [f64; 2], viewport: Rect, r: [f64; 4], anchor: [Option<f32>; 2]) -> [f64; 2] {
+  let fit = |ax: usize, view: f32| {
+    let (off, lo, len, view) = (off[ax], r[ax], r[ax + 2], f64::from(view));
+    match anchor[ax].map(f64::from) {
+      Some(a) => (lo + a * (len - view)).max(0.0),
+      None if lo < off => lo,
+      None if lo + len > off + view => (lo + len - view).min(lo),
+      None => off,
+    }
   };
-  [fit(off[0], r[0], r[2], viewport.w), fit(off[1], r[1], r[3], viewport.h)]
+  [fit(0, viewport.w), fit(1, viewport.h)]
 }
 
 #[cfg(test)]
@@ -960,6 +1050,26 @@ mod tests {
     assert_eq!(over(5.0), Cursor::Pointer);
     assert_eq!(over(25.0), Cursor::Text, "the parent's");
     assert_eq!(over(45.0), Cursor::Grab, "the next element's only");
+  }
+
+  /// An area with the pointer hidden hides it over what inherits, and an element inside it that
+  /// sets a shape shows that, as CSS's `cursor: none` does.
+  #[test]
+  fn a_hidden_pointer_is_inherited_and_overridden() {
+    let sq = Style::new().w(px(20.0)).h(px(20.0));
+    let mut st = frame(UiState::default(), |ui| {
+      ui.pointer_style(Cursor::Hidden).row(Style::new(), |ui| {
+        ui.id("plain").el(sq);
+        ui.pointer_style(Cursor::Pointer).el(sq);
+      });
+    });
+    let mut over = |x: f32| {
+      ev(&mut st, Event::MouseMove { pos: Point::new(x, 5.0), mods: Modifiers::empty() });
+      st.cursor()
+    };
+    assert_eq!(over(5.0), Cursor::Hidden);
+    assert_eq!(over(25.0), Cursor::Pointer);
+    assert_eq!(over(60.0), Cursor::Arrow, "outside");
   }
 
   #[test]
@@ -1319,10 +1429,37 @@ mod tests {
     let mut st = frame(UiState::default(), list);
     for (r, want) in [((300.0, 20.0), 220.0), ((250.0, 20.0), 220.0), ((100.0, 20.0), 100.0)] {
       st = frame(st, |ui| {
-        ui.reveal(id, Rect::new(0.0, r.0, 10.0, r.1));
+        ui.reveal(id, Rect::new(0.0, r.0, 10.0, r.1), None);
         list(ui);
       });
       assert_eq!(offset(&st, "list"), want, "{r:?}");
+    }
+  }
+
+  /// Anchored, the anchor's point of the rect goes on the viewport's, as far as the content
+  /// goes: across too, where the area scrolls both ways.
+  #[test]
+  fn reveal_puts_the_anchor_on_the_viewports() {
+    let area = |ui: &mut Ui| {
+      let s = Style::new().w(px(100.0)).h(px(100.0)).scroll(Axes::ALL);
+      ui.id("area").col(s, |ui| _ = ui.el(Style::new().w(px(1000.0)).h(px(1000.0))));
+    };
+    let id = Id::of("area");
+    let mut st = frame(UiState::default(), area);
+    let cases = [
+      (UnitPoint::TOP, (300.0, 20.0), [260.0, 300.0]),
+      (UnitPoint::CENTER, (300.0, 20.0), [260.0, 260.0]),
+      (UnitPoint::BOTTOM_TRAILING, (300.0, 20.0), [220.0, 220.0]),
+      (UnitPoint::TOP_LEADING, (990.0, 10.0), [900.0, 900.0]),
+      (UnitPoint::BOTTOM, (10.0, 10.0), [0.0, 0.0]),
+    ];
+    for (anchor, (y, h), want) in cases {
+      st = frame(st, |ui| {
+        ui.reveal(id, Rect::new(y, y, h, h), Some(anchor));
+        area(ui);
+      });
+      let off = st.scroll(id).unwrap().offset;
+      assert_eq!([off.x, off.y], want, "{anchor:?} at {y}");
     }
   }
 }

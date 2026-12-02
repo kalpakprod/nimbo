@@ -47,6 +47,7 @@ use crate::ui::{Align, ControlSize, Float, Id, Response, Style, Ui, grow, px};
 
 /// Where a toolbar item sits ([Ui::toolbar_item]), as SwiftUI's `ToolbarItemPlacement`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ToolbarItemPlacement {
   /// At the leading end, beside the window's buttons: a sidebar toggle, back and forward.
   Navigation,
@@ -80,7 +81,7 @@ pub(crate) struct Sidebar;
 impl Ui<'_> {
   /// A toolbar of the items `content` builds ([Ui::toolbar_item]), in a band
   /// [Ui::toolbar_height] high over the top of its parent: the title bar of a unified window, or
-  /// a column's part of it (see [crate::ui::containers::toolbar]). Its widgets are
+  /// a column's part of it. Its widgets are
   /// [ControlSize::Large], as a toolbar's controls are (36-point tiles on macOS 27). `content` runs
   /// once per placement, building that placement's items; it reads their clicks as anywhere. The
   /// leading items are in `id.key(0)`, the trailing ones in `id.key(1)`, the principal ones in
@@ -150,10 +151,12 @@ impl Ui<'_> {
     group: Style,
     content: impl FnMut(&mut Self),
   ) {
+    // On whole points: the items' width is the last frame's, snapped to pixels, and half a
+    // point off would snap them to the other width, moving them back each frame.
     let w = self.rect(slot.key(0)).map_or(0.0, |r| r.w);
     let off = self.rect(slot).map_or(GAP, |s| {
       let centre = band.x + band.w / 2.0 - s.x - w / 2.0;
-      centre.min(s.w - w).max(GAP)
+      centre.min(s.w - w).max(GAP).round()
     });
 
     // Laid out elsewhere (the window resized), the view runs again on where it is now.
@@ -183,7 +186,7 @@ impl Ui<'_> {
   }
 
   /// The height of the band a toolbar takes over the top of the window ([Ui::toolbar]): the title
-  /// bar's under a unified window's, at least [TOOLBAR_HEIGHT]. Content leaves it free at its
+  /// bar's under a unified window's, at least 52 (macOS 27's). Content leaves it free at its
   /// top, or draws only its ground there.
   pub fn toolbar_height(&self) -> f32 {
     self.titlebar().map_or(TOOLBAR_HEIGHT, |b| b.height.max(TOOLBAR_HEIGHT))
@@ -194,10 +197,10 @@ impl Ui<'_> {
 mod tests {
   use super::*;
   use crate::app::App;
-  use crate::harness::{Harness, mac_titlebar};
+  use crate::harness::mac_titlebar;
   use crate::scene::{Point, Rect, Size};
   use crate::ui::{Axis, Cursor, Float, Id, List, Split, Style, grow, px};
-  use crate::{Event, Icon, Modifiers, Phase, TitleBar};
+  use crate::{Event, Harness, Icon, Modifiers, Phase, TitleBar};
 
   /// A toolbar of a toggle at the leading end and a button at the trailing one, built in the
   /// other order, and a count of the toggle's clicks.
@@ -258,11 +261,11 @@ mod tests {
   #[test]
   fn the_items_follow_the_lights_where_the_platform_puts_them() {
     let lights = Rect::new(20.0, 12.0, 52.0, 12.0);
-    let h = bar(Some(TitleBar { height: 40.0, title: "", buttons: Some(lights) }));
+    let h = bar(Some(TitleBar::new(40.0, "", Some(lights))));
     let toggle = h.rect(Id::of("toggle")).unwrap();
     assert_eq!((toggle.x, mid(toggle).y), (72.0 + AFTER_BUTTONS, 18.0));
     // In full screen there are none over the content: the items from the band's end.
-    let mut h = bar(Some(TitleBar { height: 0.0, title: "", buttons: None }));
+    let mut h = bar(Some(TitleBar::new(0.0, "", None)));
     let toggle = h.rect(Id::of("toggle")).unwrap();
     assert_eq!((toggle.x, mid(toggle).y), (LEAD, TOOLBAR_HEIGHT / 2.0));
     // Nor does the band move a window in full screen, or take the presses of the content under it.
@@ -285,7 +288,7 @@ mod tests {
     assert!(!h.rt.drags_window(Point::new(320.0, 60.0)), "under the bar, the content");
     h.move_to(toggle.x, toggle.y);
     h.frame();
-    assert_eq!(h.rt.cursor(), Cursor::Pointer);
+    assert_eq!(h.cursor(), Cursor::Pointer);
     h.click(toggle.x, toggle.y);
     assert_eq!(h.app().0, 1);
   }
@@ -336,7 +339,7 @@ mod tests {
           });
           ui.toolbar_item(ToolbarItemPlacement::PrimaryAction, |ui| {
             ui.col(Style::new().w(px(120.0)), |ui| {
-              _ = ui.id("find").search(&mut self.query, "Search")
+              _ = ui.id("find").search_field(&mut self.query, "Search")
             });
           });
           ui.toolbar_item(ToolbarItemPlacement::PrimaryAction, |ui| {
@@ -532,7 +535,7 @@ mod tests {
       assert!(!h.drags_window(end.x, end.y));
       h.click(end.x, end.y);
       h.frame();
-      assert_eq!(h.focused(), Some(Id::of("find")), "{w}");
+      assert_eq!(h.focus_id(), Some(Id::of("find")), "{w}");
     }
   }
 
@@ -549,7 +552,7 @@ mod tests {
     assert!(!h.drags_window(f.x, f.y));
     h.click(f.x, f.y);
     h.frame();
-    assert_eq!(h.focused(), Some(Id::of("find")));
+    assert_eq!(h.focus_id(), Some(Id::of("find")));
     h.move_to(f.x, f.y);
     h.frame();
     assert_eq!(h.cursor(), Cursor::Text);
@@ -638,6 +641,43 @@ mod tests {
     h.event(Event::Scroll { pos: back, delta, precise: true, phase, momentum, mods });
     h.frame();
     assert!(h.scroll(Id::of("list")).unwrap().offset.y > 0.0);
+  }
+
+  /// A toolbar with a principal item of a width between whole points, and the view's runs.
+  struct Title(u32);
+
+  impl App for Title {
+    fn view(&mut self, ui: &mut Ui) {
+      self.0 += 1;
+      ui.toolbar(|ui| {
+        ui.toolbar_item(ToolbarItemPlacement::Principal, |ui| {
+          _ = ui.id("title").el(Style::new().w(px(47.77)).h(px(29.0)))
+        });
+      });
+    }
+  }
+
+  /// Centred on its width as the last frame snapped it, the title would move half a point and
+  /// snap to the other width, back and forth: the view ran three times every frame. Placed on
+  /// whole points, it holds still and a frame runs the view once.
+  #[test]
+  fn a_principal_item_between_whole_points_settles() {
+    for (w, scale) in [(611.0, 1.0), (612.0, 1.0), (611.0, 2.0)] {
+      let mut h = Harness::new(Title(0), Size::new(w, 400.0), scale);
+      h.set_titlebar(Some(mac_titlebar("", false)));
+      h.frame();
+      h.frame();
+      let at = h.rect(Id::of("title")).unwrap();
+      for _ in 0..3 {
+        h.app_mut().0 = 0;
+        h.redraw();
+        h.frame();
+        assert_eq!(h.app().0, 1, "{w} at {scale}: the view's runs");
+        assert_eq!(h.rect(Id::of("title")).unwrap(), at, "{w} at {scale}: still");
+      }
+
+      assert!((mid(at).x - w / 2.0).abs() <= 1.0, "{w} at {scale}: centred, {at:?}");
+    }
   }
 
   /// A 100-point header, then a column with a toolbar in it, lower in the window.

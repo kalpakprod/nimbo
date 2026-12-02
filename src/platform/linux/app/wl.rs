@@ -27,7 +27,6 @@ fns!(Wl {
 
 fns!(GdkWayland {
   fn gdk_wayland_display_get_wl_display(display: P) -> P;
-  fn g_main_context_is_owner(context: P) -> c_int;
 });
 
 /// `wl_interface`.
@@ -109,36 +108,33 @@ pub(super) fn lw() -> Option<&'static Lw> {
   .as_ref()
 }
 
-/// GTK's connection, the app's registry on it, and the globals that told (interface, name,
-/// version).
+/// GTK's connection and the app's registry on it.
 pub(super) struct Client {
   display: P,
   registry: P,
-  globals: Vec<(String, u32, u32)>,
 }
 
 thread_local! {
   /// Made at the first use; `None` off Wayland.
   static CLIENT: RefCell<Option<Option<&'static Client>>> = const { RefCell::new(None) };
+  /// The globals the registry told and still has (interface, name, version).
   static GLOBALS: RefCell<Vec<(String, u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The client, made once on GTK's display: `None` off Wayland, before GTK runs, or off its main
 /// thread, where GTK's display is not to be used.
 pub(super) fn client() -> Option<&'static Client> {
-  if !super::running() || !main() {
+  if !main() {
     return None;
   }
 
   CLIENT.with_borrow_mut(|c| *c.get_or_insert_with(|| connect().map(|c| &*Box::leak(Box::new(c)))))
 }
 
-/// The thread runs GTK's loop (it owns GLib's default context), the only one that may use GTK's
-/// display.
+/// The thread runs GTK, the only one that may use GTK's display: also in the app's `start`,
+/// before its loop turns ([super::running], kept on that thread alone).
 pub(super) fn main() -> bool {
-  static GDK: OnceLock<Option<GdkWayland>> = OnceLock::new();
-  let g = GDK.get_or_init(|| GdkWayland::load(&lib()?)).as_ref();
-  g.is_some_and(|g| unsafe { (g.g_main_context_is_owner)(null_mut()) } != 0)
+  super::running()
 }
 
 fn connect() -> Option<Client> {
@@ -157,7 +153,7 @@ fn connect() -> Option<Client> {
   let registry = marshal(display, 1, l.registry, &mut [Arg { o: null_mut() }]);
   listen(registry, &[global as Fp, removed as Fp]);
   unsafe { (l.wl.wl_display_roundtrip)(display) };
-  Some(Client { display, registry, globals: GLOBALS.take() })
+  Some(Client { display, registry })
 }
 
 unsafe extern "C" fn global(_: P, _: P, id: u32, name: *const c_char, version: u32) {
@@ -166,13 +162,15 @@ unsafe extern "C" fn global(_: P, _: P, id: u32, name: *const c_char, version: u
 }
 
 /// A global gone: what the app bound stays as long as the compositor keeps it.
-unsafe extern "C" fn removed(_: P, _: P, _: u32) {}
+unsafe extern "C" fn removed(_: P, _: P, id: u32) {
+  GLOBALS.with_borrow_mut(|g| g.retain(|(_, n, _)| *n != id));
+}
 
 impl Client {
   /// Binds the first global of `interface` at version 1; `None` where the compositor has none.
   pub(super) fn bind(&self, name: &CStr, interface: *const Interface) -> Option<P> {
     let name_str = name.to_str().ok()?;
-    let &(_, id, _) = self.globals.iter().find(|(n, ..)| n == name_str)?;
+    let id = GLOBALS.with_borrow(|g| Some(g.iter().find(|(n, ..)| n == name_str)?.1))?;
     let mut args = [Arg { u: id }, Arg { s: name.as_ptr() }, Arg { u: 1 }, Arg { o: null_mut() }];
     let wl = &lw()?.wl;
     // `wl_registry.bind`.
@@ -213,10 +211,22 @@ pub(super) fn destroy(proxy: P, opcode: u32) {
   unsafe { (wl.wl_proxy_marshal_array_flags)(proxy, opcode, null(), version, 1, null_mut()) };
 }
 
-/// Listens to `proxy`'s events, `handlers` in their order, leaked as the proxy may outlive the
-/// call.
+/// Listens to `proxy`'s events, `handlers` in their order: a table libwayland reads as long as
+/// the proxy lives, leaked once for each set of handlers (an offer comes at each selection).
 pub(super) fn listen(proxy: P, handlers: &[Fp]) {
+  thread_local! {
+    static TABLES: RefCell<Vec<&'static [Fp]>> = const { RefCell::new(Vec::new()) };
+  }
+
   let wl = &lw().expect("loaded before a listener").wl;
-  let table = Box::leak(handlers.to_vec().into_boxed_slice());
+  let table = TABLES.with_borrow_mut(|all| {
+    if let Some(t) = all.iter().find(|t| **t == handlers) {
+      return *t;
+    }
+
+    let t: &'static [Fp] = Box::leak(handlers.to_vec().into_boxed_slice());
+    all.push(t);
+    t
+  });
   unsafe { (wl.wl_proxy_add_listener)(proxy, table.as_ptr(), null_mut()) };
 }
