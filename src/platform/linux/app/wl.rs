@@ -109,17 +109,16 @@ pub(super) fn lw() -> Option<&'static Lw> {
   .as_ref()
 }
 
-/// GTK's connection, the app's registry on it, and the globals that told (interface, name,
-/// version).
+/// GTK's connection and the app's registry on it.
 pub(super) struct Client {
   display: P,
   registry: P,
-  globals: Vec<(String, u32, u32)>,
 }
 
 thread_local! {
   /// Made at the first use; `None` off Wayland.
   static CLIENT: RefCell<Option<Option<&'static Client>>> = const { RefCell::new(None) };
+  /// The globals the registry told and still has (interface, name, version).
   static GLOBALS: RefCell<Vec<(String, u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -157,7 +156,7 @@ fn connect() -> Option<Client> {
   let registry = marshal(display, 1, l.registry, &mut [Arg { o: null_mut() }]);
   listen(registry, &[global as Fp, removed as Fp]);
   unsafe { (l.wl.wl_display_roundtrip)(display) };
-  Some(Client { display, registry, globals: GLOBALS.take() })
+  Some(Client { display, registry })
 }
 
 unsafe extern "C" fn global(_: P, _: P, id: u32, name: *const c_char, version: u32) {
@@ -166,13 +165,15 @@ unsafe extern "C" fn global(_: P, _: P, id: u32, name: *const c_char, version: u
 }
 
 /// A global gone: what the app bound stays as long as the compositor keeps it.
-unsafe extern "C" fn removed(_: P, _: P, _: u32) {}
+unsafe extern "C" fn removed(_: P, _: P, id: u32) {
+  GLOBALS.with_borrow_mut(|g| g.retain(|(_, n, _)| *n != id));
+}
 
 impl Client {
   /// Binds the first global of `interface` at version 1; `None` where the compositor has none.
   pub(super) fn bind(&self, name: &CStr, interface: *const Interface) -> Option<P> {
     let name_str = name.to_str().ok()?;
-    let &(_, id, _) = self.globals.iter().find(|(n, ..)| n == name_str)?;
+    let id = GLOBALS.with_borrow(|g| Some(g.iter().find(|(n, ..)| n == name_str)?.1))?;
     let mut args = [Arg { u: id }, Arg { s: name.as_ptr() }, Arg { u: 1 }, Arg { o: null_mut() }];
     let wl = &lw()?.wl;
     // `wl_registry.bind`.
