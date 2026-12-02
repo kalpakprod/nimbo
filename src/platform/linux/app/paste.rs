@@ -422,7 +422,7 @@ fn controlled(id: u64, types: Types, on_read: Option<OnRead>) -> Option<u64> {
   let names: Vec<String> = types.iter().map(|t| t.0.clone()).collect();
   // Set before it serves: a read comes only once the compositor has it.
   SERVED.set(Some(Served { id, types, on_read }));
-  if !datactl::offer(&names) {
+  if !datactl::offer(&names, id) {
     SERVED.set(None);
     return None;
   }
@@ -476,6 +476,11 @@ pub(super) fn serving() -> bool {
 /// Another owner took the clipboard: what the app served goes.
 pub(super) fn lost() {
   SERVED.set(None);
+}
+
+/// Another owner took what the app served as `id`: it goes, unless the app serves another since.
+pub(super) fn lost_if(id: u64) {
+  SERVED.with_borrow_mut(|s| _ = s.take_if(|s| s.id == id));
 }
 
 /// `GtkClipboardClearFunc`: another owner took the selection (or the app replaced it).

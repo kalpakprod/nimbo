@@ -211,10 +211,22 @@ pub(super) fn destroy(proxy: P, opcode: u32) {
   unsafe { (wl.wl_proxy_marshal_array_flags)(proxy, opcode, null(), version, 1, null_mut()) };
 }
 
-/// Listens to `proxy`'s events, `handlers` in their order, leaked as the proxy may outlive the
-/// call.
+/// Listens to `proxy`'s events, `handlers` in their order: a table libwayland reads as long as
+/// the proxy lives, leaked once for each set of handlers (an offer comes at each selection).
 pub(super) fn listen(proxy: P, handlers: &[Fp]) {
+  thread_local! {
+    static TABLES: RefCell<Vec<&'static [Fp]>> = const { RefCell::new(Vec::new()) };
+  }
+
   let wl = &lw().expect("loaded before a listener").wl;
-  let table = Box::leak(handlers.to_vec().into_boxed_slice());
+  let table = TABLES.with_borrow_mut(|all| {
+    if let Some(t) = all.iter().find(|t| **t == handlers) {
+      return *t;
+    }
+
+    let t: &'static [Fp] = Box::leak(handlers.to_vec().into_boxed_slice());
+    all.push(t);
+    t
+  });
   unsafe { (wl.wl_proxy_add_listener)(proxy, table.as_ptr(), null_mut()) };
 }

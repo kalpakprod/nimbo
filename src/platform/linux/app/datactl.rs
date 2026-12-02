@@ -122,8 +122,8 @@ struct State {
   /// The offers the device announced, with their types; the selection's, when it has one.
   offers: Vec<(usize, Vec<String>)>,
   selection: Option<usize>,
-  /// The source the app set, while no other owner took the selection.
-  source: Option<usize>,
+  /// The source the app set and the id of what it serves, while no other owner took the selection.
+  source: Option<(usize, u64)>,
 }
 
 thread_local! {
@@ -219,15 +219,16 @@ unsafe extern "C" fn send(_: P, _: P, kind: *const c_char, fd: c_int) {
 
 /// Another owner took the selection: what the app served goes.
 unsafe extern "C" fn cancelled(_: P, source: P) {
-  let ours = STATE.with_borrow_mut(|s| s.source.take_if(|&mut o| o == source as usize).is_some());
+  let ours = STATE.with_borrow_mut(|s| s.source.take_if(|o| o.0 == source as usize));
   wl::destroy(source, DESTROY_SOURCE);
-  if ours {
-    paste::lost();
+  // What the app served through it, unless it serves another since (the portal's, say).
+  if let Some((_, id)) = ours {
+    paste::lost_if(id);
   }
 }
 
-/// Takes the selection with `types`, their bytes from [paste::read] at each read.
-pub(super) fn offer(types: &[String]) -> bool {
+/// Takes the selection with `types`, served as `id`, their bytes from [paste::read] at each read.
+pub(super) fn offer(types: &[String], id: u64) -> bool {
   with(|d| {
     let mut args = [Arg { o: null_mut() }];
     let source = wl::marshal(d.manager, CREATE_SOURCE, d.protocol.source, &mut args);
@@ -237,18 +238,20 @@ pub(super) fn offer(types: &[String]) -> bool {
       wl::marshal(source, OFFER, null(), &mut [Arg { s: t.as_ptr() }]);
     }
 
-    set(d, source);
+    set(d, Some((source, id)));
     d.client.roundtrip()
   })
   .unwrap_or(false)
 }
 
-/// The selection set to `source` (null: emptied), the app's source before it gone.
-fn set(d: &Device, source: P) {
-  let new = (!source.is_null()).then_some(source as usize);
+/// The selection set to `source` and the id it serves (none: emptied), the app's source before it
+/// gone.
+fn set(d: &Device, source: Option<(P, u64)>) {
+  let new = source.map(|(p, id)| (p as usize, id));
   let old = STATE.with_borrow_mut(|s| std::mem::replace(&mut s.source, new));
-  wl::marshal(d.device, SET_SELECTION, null(), &mut [Arg { o: source }]);
-  if let Some(old) = old.filter(|&o| Some(o) != new) {
+  let p = source.map_or(null_mut(), |s| s.0);
+  wl::marshal(d.device, SET_SELECTION, null(), &mut [Arg { o: p }]);
+  if let Some((old, _)) = old.filter(|o| Some(o.0) != new.map(|n| n.0)) {
     wl::destroy(old as P, DESTROY_SOURCE);
   }
 }
@@ -256,7 +259,7 @@ fn set(d: &Device, source: P) {
 /// Empties the clipboard: what the app owns goes.
 pub(super) fn clear() -> bool {
   with(|d| {
-    set(d, null_mut());
+    set(d, None);
     d.client.roundtrip()
   })
   .unwrap_or(false)
