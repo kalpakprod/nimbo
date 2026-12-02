@@ -11,7 +11,7 @@
 
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -164,9 +164,11 @@ unsafe extern "C" fn on_start(_: P) -> c_int {
   0
 }
 
-/// Binds the manager once, on the main thread: the windows come at the roundtrip.
+/// Binds the manager once, on the main thread: the windows come at the roundtrip, which may run
+/// a callback that looks at the focus again (a clipboard read's): that one finds it not started.
 fn start() {
-  if PHASE.load(Ordering::Acquire) >= ON {
+  static STARTING: AtomicBool = AtomicBool::new(false);
+  if PHASE.load(Ordering::Acquire) >= ON || STARTING.swap(true, Ordering::AcqRel) {
     return;
   }
 
